@@ -1,7 +1,9 @@
+import copy
 import json
 import os
+import tempfile
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 CONFIG_FILE = "config.json"
@@ -34,6 +36,12 @@ MARKETPLACE_UPLOAD_PAYMENT_API = os.getenv(
     "MARKETPLACE_UPLOAD_PAYMENT_API",
     f"{MARKETPLACE_BASE_DOMAIN.rstrip('/')}/api/v1/roblox/external/marketplace/order/upload-payment",
 )
+
+# Remote Control Plane Sync (MedusaBlox Dashboard)
+MEDUSABLOX_CONFIG_API_URL = os.getenv("MEDUSABLOX_CONFIG_API_URL", "").strip().rstrip("/")
+DISCORD_BOT_API_KEY = os.getenv("DISCORD_BOT_API_KEY", "").strip()
+BOT_CONFIG_SYNC_INTERVAL_SECONDS = max(15, int(os.getenv("BOT_CONFIG_SYNC_INTERVAL_SECONDS", "45")))
+
 MERCHANT_CONFIG_FILE = "merchant_config.json"
 MEDUSABLOX_GUILD_ID = 1479845174430404738
 MEDUSABLOX_DISCORD_INVITE_URL = "https://discord.gg/BJ6hQE8zAb"
@@ -63,17 +71,228 @@ CALC_TYPE_ICONS = {
     "send": "✈️",
 }
 
+# In-memory caches to avoid blocking disk I/O during asyncio Discord events
+_CONFIG_CACHE: Optional[dict] = None
+_MERCHANT_CONFIG_CACHE: Optional[dict] = None
+_REMOTE_GLOBAL_STATE: dict = {
+    "admin_fee_rate": ADMIN_FEE_RATE,
+    "calc_min_robux": CALC_MIN_ROBUX,
+    "calc_rates": dict(CALC_RATES),
+    "primary_guild_id": MEDUSABLOX_GUILD_ID,
+    "discord_invite_url": MEDUSABLOX_DISCORD_INVITE_URL,
+    "community_groups": [],
+    "reseller_groups": [],
+}
+_SYNC_CALLBACK: Optional[Callable[[str, dict, Optional[int]], None]] = None
+_SUPPRESS_SYNC_PUSH: bool = False
+
+
+def register_sync_callback(callback: Optional[Callable[[str, dict, Optional[int]], None]]):
+    global _SYNC_CALLBACK
+    _SYNC_CALLBACK = callback
+
+
+def emit_bot_sync(scope: str, data: dict, guild_id: Optional[int] = None):
+    if _SUPPRESS_SYNC_PUSH or _SYNC_CALLBACK is None:
+        return
+    try:
+        _SYNC_CALLBACK(scope, data, guild_id)
+    except Exception:
+        pass
+
+
+def _atomic_write_json(filepath: str, payload: dict):
+    directory = os.path.dirname(os.path.abspath(filepath)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_cfg_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, filepath)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def get_admin_fee_rate() -> float:
+    return float(_REMOTE_GLOBAL_STATE.get("admin_fee_rate", ADMIN_FEE_RATE))
+
+
+def get_calc_rates() -> dict:
+    return dict(_REMOTE_GLOBAL_STATE.get("calc_rates", CALC_RATES))
+
+
+def get_calc_min_robux() -> int:
+    return int(_REMOTE_GLOBAL_STATE.get("calc_min_robux", CALC_MIN_ROBUX))
+
+
+def get_primary_guild_id() -> int:
+    try:
+        return int(_REMOTE_GLOBAL_STATE.get("primary_guild_id", MEDUSABLOX_GUILD_ID))
+    except (TypeError, ValueError):
+        return MEDUSABLOX_GUILD_ID
+
+
+def get_discord_invite_url() -> str:
+    return str(_REMOTE_GLOBAL_STATE.get("discord_invite_url") or MEDUSABLOX_DISCORD_INVITE_URL)
+
+
+def get_remote_roblox_groups(config_type: str = "community") -> list:
+    key = "reseller_groups" if config_type == "reseller" else "community_groups"
+    groups = _REMOTE_GLOBAL_STATE.get(key) or []
+    return copy.deepcopy(groups) if isinstance(groups, list) else []
+
 
 def load_config() -> dict:
+    global _CONFIG_CACHE
+    if _CONFIG_CACHE is not None:
+        return _CONFIG_CACHE
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            return json.load(f)
-    return {}
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                _CONFIG_CACHE = data if isinstance(data, dict) else {}
+                return _CONFIG_CACHE
+        except Exception:
+            _CONFIG_CACHE = {}
+            return _CONFIG_CACHE
+    _CONFIG_CACHE = {}
+    return _CONFIG_CACHE
 
 
 def save_config(config: dict):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    global _CONFIG_CACHE
+    _CONFIG_CACHE = config
+    _atomic_write_json(CONFIG_FILE, config)
+
+
+def apply_remote_config_payload(payload: dict) -> Optional[dict]:
+    """
+    Merges remote config payload from MedusaBlox Laravel API into in-memory caches
+    and writes atomic local JSON fallbacks without triggering push-back loops.
+    Returns remote stock_info dict if present.
+    """
+    global _SUPPRESS_SYNC_PUSH, ADMIN_FEE_RATE, CALC_MIN_ROBUX, MEDUSABLOX_GUILD_ID, MEDUSABLOX_DISCORD_INVITE_URL
+
+    if not isinstance(payload, dict):
+        return None
+
+    _SUPPRESS_SYNC_PUSH = True
+    try:
+        # 1. Global settings
+        g = payload.get("global")
+        if isinstance(g, dict):
+            if "admin_fee_rate" in g:
+                ADMIN_FEE_RATE = float(g["admin_fee_rate"])
+                _REMOTE_GLOBAL_STATE["admin_fee_rate"] = ADMIN_FEE_RATE
+            if "calc_min_robux" in g:
+                CALC_MIN_ROBUX = max(1, int(g["calc_min_robux"]))
+                _REMOTE_GLOBAL_STATE["calc_min_robux"] = CALC_MIN_ROBUX
+            if isinstance(g.get("calc_rates"), dict):
+                merged_rates = dict(CALC_RATES)
+                for k in CALC_TYPE_ORDER:
+                    if k in g["calc_rates"]:
+                        merged_rates[k] = max(0, int(g["calc_rates"][k]))
+                CALC_RATES.clear()
+                CALC_RATES.update(merged_rates)
+                _REMOTE_GLOBAL_STATE["calc_rates"] = dict(merged_rates)
+            if g.get("primary_guild_id"):
+                try:
+                    MEDUSABLOX_GUILD_ID = int(g["primary_guild_id"])
+                    _REMOTE_GLOBAL_STATE["primary_guild_id"] = MEDUSABLOX_GUILD_ID
+                except (TypeError, ValueError):
+                    pass
+            if g.get("discord_invite_url"):
+                MEDUSABLOX_DISCORD_INVITE_URL = str(g["discord_invite_url"])
+                _REMOTE_GLOBAL_STATE["discord_invite_url"] = MEDUSABLOX_DISCORD_INVITE_URL
+            if isinstance(g.get("community_groups"), list):
+                _REMOTE_GLOBAL_STATE["community_groups"] = g["community_groups"]
+            if isinstance(g.get("reseller_groups"), list):
+                _REMOTE_GLOBAL_STATE["reseller_groups"] = g["reseller_groups"]
+
+        # 2. Guild configs (preserve local ephemeral __meta__, __rating_sessions__, __dm_order_sessions__)
+        remote_guilds = payload.get("guilds")
+        if isinstance(remote_guilds, dict):
+            current = load_config()
+            next_config = {}
+            for k, v in current.items():
+                if str(k).startswith("__"):
+                    next_config[k] = v
+
+            for guild_key, gcfg in remote_guilds.items():
+                if not isinstance(gcfg, dict):
+                    continue
+                normalized = dict(gcfg)
+                # Normalize numeric Snowflake IDs expected by existing discord.py handlers
+                for id_field in ("lb_channel_id", "lb_message_id", "rating_log_channel_id", "autodelete_automod_rule_id"):
+                    if normalized.get(id_field) is not None:
+                        try:
+                            normalized[id_field] = int(normalized[id_field])
+                        except (TypeError, ValueError):
+                            normalized.pop(id_field, None)
+                for list_field in ("order_role_ids", "autodelete_whitelist_role_ids"):
+                    if isinstance(normalized.get(list_field), list):
+                        parsed_ids = []
+                        for rid in normalized[list_field]:
+                            try:
+                                parsed_ids.append(int(rid))
+                            except (TypeError, ValueError):
+                                continue
+                        normalized[list_field] = parsed_ids
+                for sk, sv in list(normalized.items()):
+                    if str(sk).startswith("sticky_") and isinstance(sv, dict):
+                        st_copy = dict(sv)
+                        if st_copy.get("channel_id") is not None:
+                            try:
+                                st_copy["channel_id"] = int(st_copy["channel_id"])
+                            except (TypeError, ValueError):
+                                st_copy["channel_id"] = None
+                        if st_copy.get("message_id") is not None:
+                            try:
+                                st_copy["message_id"] = int(st_copy["message_id"])
+                            except (TypeError, ValueError):
+                                st_copy["message_id"] = None
+                        # Preserve local live sticky message_id if remote did not specify one
+                        local_existing_sticky = (
+                            current.get(str(guild_key), {}).get(sk)
+                            if isinstance(current.get(str(guild_key)), dict)
+                            else None
+                        )
+                        if (
+                            st_copy.get("message_id") is None
+                            and isinstance(local_existing_sticky, dict)
+                            and local_existing_sticky.get("channel_id") == st_copy.get("channel_id")
+                            and local_existing_sticky.get("message_id")
+                        ):
+                            st_copy["message_id"] = local_existing_sticky["message_id"]
+                        normalized[sk] = st_copy
+                # Preserve local live lb_message_id if channel did not change
+                local_g = current.get(str(guild_key))
+                if (
+                    isinstance(local_g, dict)
+                    and normalized.get("lb_channel_id")
+                    and not normalized.get("lb_message_id")
+                    and local_g.get("lb_channel_id") == normalized.get("lb_channel_id")
+                    and local_g.get("lb_message_id")
+                ):
+                    normalized["lb_message_id"] = local_g["lb_message_id"]
+
+                next_config[str(guild_key)] = normalized
+
+            save_config(next_config)
+
+        # 3. Merchant catalog
+        remote_merchants = payload.get("merchants")
+        if isinstance(remote_merchants, dict) and remote_merchants:
+            save_merchant_config(remote_merchants)
+
+        stock_info = payload.get("stock_info")
+        return stock_info if isinstance(stock_info, dict) else None
+    finally:
+        _SUPPRESS_SYNC_PUSH = False
 
 
 def get_bot_meta() -> dict:
@@ -127,6 +346,15 @@ def set_guild_config(guild_id: int, qris: str, merchant: str, foreigner_qris: Op
     else:
         config[guild_key].pop("foreigner_static_qris", None)
     save_config(config)
+    emit_bot_sync(
+        "guild",
+        {
+            "static_qris": qris,
+            "merchant_name": merchant,
+            "foreigner_static_qris": foreigner_qris or None,
+        },
+        guild_id=guild_id,
+    )
 
 
 def delete_guild_config(guild_id: int):
@@ -139,6 +367,15 @@ def delete_guild_config(guild_id: int):
         if not config[guild_key]:
             del config[guild_key]
         save_config(config)
+    emit_bot_sync(
+        "guild",
+        {
+            "static_qris": None,
+            "merchant_name": None,
+            "foreigner_static_qris": None,
+        },
+        guild_id=guild_id,
+    )
 
 
 def set_leaderboard_config(guild_id: int, channel_id: int, message_id: int = None):
@@ -149,6 +386,14 @@ def set_leaderboard_config(guild_id: int, channel_id: int, message_id: int = Non
     if message_id:
         config[str(guild_id)]["lb_message_id"] = message_id
     save_config(config)
+    emit_bot_sync(
+        "guild",
+        {
+            "lb_channel_id": str(channel_id),
+            "lb_message_id": str(message_id) if message_id else None,
+        },
+        guild_id=guild_id,
+    )
 
 
 def delete_leaderboard_config(guild_id: int):
@@ -160,6 +405,11 @@ def delete_leaderboard_config(guild_id: int):
         if not config[guild_key]:
             del config[guild_key]
         save_config(config)
+    emit_bot_sync(
+        "guild",
+        {"lb_channel_id": None, "lb_message_id": None},
+        guild_id=guild_id,
+    )
 
 
 def get_leaderboard_config(guild_id: int) -> Optional[dict]:
@@ -167,7 +417,7 @@ def get_leaderboard_config(guild_id: int) -> Optional[dict]:
     channel_id = cfg.get("lb_channel_id")
     if not channel_id:
         return None
-    return {"channel_id": channel_id, "message_id": cfg.get("lb_message_id")}
+    return {"channel_id": int(channel_id), "message_id": int(cfg["lb_message_id"]) if cfg.get("lb_message_id") else None}
 
 
 def set_rating_log_config(guild_id: int, channel_id: int):
@@ -177,6 +427,7 @@ def set_rating_log_config(guild_id: int, channel_id: int):
         config[guild_key] = {}
     config[guild_key]["rating_log_channel_id"] = channel_id
     save_config(config)
+    emit_bot_sync("guild", {"rating_log_channel_id": str(channel_id)}, guild_id=guild_id)
 
 
 def delete_rating_log_config(guild_id: int):
@@ -187,6 +438,7 @@ def delete_rating_log_config(guild_id: int):
         if not config[guild_key]:
             del config[guild_key]
         save_config(config)
+    emit_bot_sync("guild", {"rating_log_channel_id": None}, guild_id=guild_id)
 
 
 def get_rating_log_config(guild_id: int) -> Optional[dict]:
@@ -194,7 +446,7 @@ def get_rating_log_config(guild_id: int) -> Optional[dict]:
     channel_id = cfg.get("rating_log_channel_id")
     if not channel_id:
         return None
-    return {"channel_id": channel_id}
+    return {"channel_id": int(channel_id)}
 
 
 def get_all_rating_log_configs() -> list:
@@ -226,11 +478,13 @@ def get_next_rating_order_id(guild_id: int, custom_order_id: Optional[str] = Non
         if cleaned_custom.isdigit():
             config[guild_key]["rating_order_counter"] = int(cleaned_custom)
             save_config(config)
+            emit_bot_sync("guild", {"rating_order_counter": int(cleaned_custom)}, guild_id=guild_id)
         return cleaned_custom
 
     current_counter = int(config[guild_key].get("rating_order_counter", 0) or 0) + 1
     config[guild_key]["rating_order_counter"] = current_counter
     save_config(config)
+    emit_bot_sync("guild", {"rating_order_counter": current_counter}, guild_id=guild_id)
     return f"{current_counter:04d}"
 
 
@@ -240,7 +494,6 @@ def save_rating_session(message_id: int, data: dict):
     if not isinstance(sessions, dict):
         sessions = {}
     sessions[str(message_id)] = data
-    # Keep only the latest 200 active rating sessions to prevent config bloat
     if len(sessions) > 200:
         oldest_keys = list(sessions.keys())[:-200]
         for k in oldest_keys:
@@ -322,6 +575,7 @@ def set_order_role_config(guild_id: int, role_ids):
         config[guild_key]["order_role_ids"] = normalized_role_ids
         config[guild_key].pop("order_role_id", None)
     save_config(config)
+    emit_bot_sync("guild", {"order_role_ids": [str(rid) for rid in normalized_role_ids]}, guild_id=guild_id)
 
 
 def get_order_role_ids(guild_id: int):
@@ -383,6 +637,15 @@ def set_autodelete_config(
     if automod_rule_id is not None:
         config[guild_key]["autodelete_automod_rule_id"] = int(automod_rule_id)
     save_config(config)
+
+    sync_payload = {
+        "autodelete_url_enabled": bool(enabled),
+        "autodelete_whitelist_role_ids": [str(rid) for rid in normalized_role_ids],
+    }
+    if automod_rule_id is not None:
+        sync_payload["autodelete_automod_rule_id"] = str(int(automod_rule_id))
+    emit_bot_sync("guild", sync_payload, guild_id=guild_id)
+
     return {
         "enabled": bool(enabled),
         "whitelist_role_ids": normalized_role_ids,
@@ -391,18 +654,26 @@ def set_autodelete_config(
 
 
 def load_merchant_config() -> dict:
+    global _MERCHANT_CONFIG_CACHE
+    if _MERCHANT_CONFIG_CACHE is not None:
+        return _MERCHANT_CONFIG_CACHE
     if os.path.exists(MERCHANT_CONFIG_FILE):
-        with open(MERCHANT_CONFIG_FILE, "r") as f:
+        with open(MERCHANT_CONFIG_FILE, "r", encoding="utf-8") as f:
             try:
-                return json.load(f)
+                data = json.load(f)
+                _MERCHANT_CONFIG_CACHE = data if isinstance(data, dict) else {}
+                return _MERCHANT_CONFIG_CACHE
             except Exception:
-                return {}
-    return {}
+                _MERCHANT_CONFIG_CACHE = {}
+                return _MERCHANT_CONFIG_CACHE
+    _MERCHANT_CONFIG_CACHE = {}
+    return _MERCHANT_CONFIG_CACHE
 
 
 def save_merchant_config(config: dict):
-    with open(MERCHANT_CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    global _MERCHANT_CONFIG_CACHE
+    _MERCHANT_CONFIG_CACHE = config
+    _atomic_write_json(MERCHANT_CONFIG_FILE, config)
 
 
 def set_merchant_config(merchant_code: str, merchant_name: str) -> dict:
@@ -443,6 +714,16 @@ def add_merchant_product(merchant_code: str, product_name: str, price: int) -> t
 
     config[code_upper]["products"] = products
     save_merchant_config(config)
+    emit_bot_sync(
+        "merchant",
+        {
+            "action": "upsert",
+            "merchant_code": code_upper,
+            "merchant_name": config[code_upper].get("merchant_name", code_upper),
+            "product_name": product_name_clean,
+            "price": int(price),
+        },
+    )
     action_text = "diupdate" if updated else "ditambahkan"
     return True, f"Produk `{product_name_clean}` berhasil {action_text} ke merchant `{code_upper}`."
 
@@ -470,6 +751,14 @@ def delete_merchant_product(merchant_code: str, product_name: str) -> tuple[bool
 
     config[code_upper]["products"] = new_products
     save_merchant_config(config)
+    emit_bot_sync(
+        "merchant",
+        {
+            "action": "delete",
+            "merchant_code": code_upper,
+            "product_name": product_name_clean,
+        },
+    )
     return True, f"Produk `{product_name_clean}` berhasil dihapus dari merchant `{code_upper}`."
 
 
@@ -524,6 +813,15 @@ def set_sticky_config(
         current.update(extra)
     config[guild_key][key] = current
     save_config(config)
+
+    sync_copy = dict(current)
+    sync_copy["channel_id"] = str(current["channel_id"])
+    sync_copy["message_id"] = str(current["message_id"]) if current.get("message_id") else None
+    emit_bot_sync(
+        "guild",
+        {"sticky_update": {"type": sticky_type, "config": sync_copy}},
+        guild_id=guild_id,
+    )
     return current
 
 
@@ -536,5 +834,10 @@ def delete_sticky_config(guild_id: int, sticky_type: str) -> Optional[dict]:
         if not config[guild_key]:
             del config[guild_key]
         save_config(config)
+        emit_bot_sync(
+            "guild",
+            {"sticky_update": {"type": sticky_type, "delete": True}},
+            guild_id=guild_id,
+        )
         return removed
     return None

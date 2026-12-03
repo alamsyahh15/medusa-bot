@@ -7,6 +7,7 @@ from typing import Optional
 import discord
 from discord import app_commands
 
+from .config import emit_bot_sync
 from .helpers import log_debug
 
 NOTIF_USER_FILE = "notif_stock_user.json"
@@ -84,9 +85,34 @@ def load_stock_info() -> dict:
     }
 
 
-def save_stock_info(data: dict):
+def save_stock_info(data: dict, sync_remote: bool = True):
     with open(STOCK_INFO_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    if sync_remote:
+        emit_bot_sync(
+            "stock",
+            {
+                "gamepass": int(data.get("gamepass", 0)),
+                "group_payout": int(data.get("group_payout", 0)),
+                "via_username": int(data.get("via_username", 0)),
+                "last_updated": int(data.get("last_updated", 0)),
+                "embed_channel_id": str(data["embed_channel_id"]) if data.get("embed_channel_id") else None,
+                "embed_message_id": str(data["embed_message_id"]) if data.get("embed_message_id") else None,
+            },
+        )
+
+
+def apply_remote_stock_info(remote_data: dict):
+    current = load_stock_info()
+    merged = {
+        "gamepass": int(remote_data.get("gamepass", current.get("gamepass", 0))),
+        "group_payout": int(remote_data.get("group_payout", current.get("group_payout", 0))),
+        "via_username": int(remote_data.get("via_username", current.get("via_username", 0))),
+        "last_updated": int(remote_data.get("last_updated", current.get("last_updated", 0))),
+        "embed_channel_id": int(remote_data["embed_channel_id"]) if remote_data.get("embed_channel_id") else current.get("embed_channel_id"),
+        "embed_message_id": int(remote_data["embed_message_id"]) if remote_data.get("embed_message_id") else current.get("embed_message_id"),
+    }
+    save_stock_info(merged, sync_remote=False)
 
 
 def format_robux_amount(amount: int) -> str:

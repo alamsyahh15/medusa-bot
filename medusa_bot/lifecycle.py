@@ -1,6 +1,11 @@
 from discord.ext import tasks
 
-from .config import get_autodelete_config, get_leaderboard_config, set_leaderboard_config
+from .config import (
+    BOT_CONFIG_SYNC_INTERVAL_SECONDS,
+    get_autodelete_config,
+    get_leaderboard_config,
+    set_leaderboard_config,
+)
 from .helpers import (
     handle_autodelete_message,
     handle_dm_payment_message,
@@ -9,6 +14,7 @@ from .helpers import (
     post_or_edit_leaderboard,
     sync_autodelete_automod_rule,
 )
+from .remote_sync import is_remote_sync_enabled, pull_remote_config, send_heartbeat
 
 
 def register_lifecycle(bot):
@@ -21,6 +27,22 @@ def register_lifecycle(bot):
     async def before_scheduler():
         await bot.wait_until_ready()
 
+    @tasks.loop(seconds=BOT_CONFIG_SYNC_INTERVAL_SECONDS)
+    async def remote_config_sync_loop():
+        await pull_remote_config(getattr(bot, "http_session", None))
+
+    @remote_config_sync_loop.before_loop
+    async def before_remote_config_sync():
+        await bot.wait_until_ready()
+
+    @tasks.loop(minutes=5)
+    async def remote_heartbeat_loop():
+        await send_heartbeat(bot)
+
+    @remote_heartbeat_loop.before_loop
+    async def before_remote_heartbeat():
+        await bot.wait_until_ready()
+
     @bot.event
     async def on_ready():
         print(f"✅ Bot aktif sebagai {bot.user} (ID: {bot.user.id})")
@@ -29,11 +51,30 @@ def register_lifecycle(bot):
             leaderboard_scheduler.start()
             print("✅ Leaderboard scheduler dimulai")
 
+        if is_remote_sync_enabled():
+            await send_heartbeat(bot)
+            if not remote_config_sync_loop.is_running():
+                remote_config_sync_loop.start()
+                print(f"✅ Remote config sync dimulai (interval {BOT_CONFIG_SYNC_INTERVAL_SECONDS}s)")
+            if not remote_heartbeat_loop.is_running():
+                remote_heartbeat_loop.start()
+                print("✅ Remote heartbeat dimulai (interval 5m)")
+
         for guild in bot.guilds:
             cfg = get_autodelete_config(guild.id)
             if cfg.get("enabled"):
                 ok, msg = await sync_autodelete_automod_rule(bot, guild)
                 print(f"🛡️ Auto-Delete sync [{guild.name}]: {msg}")
+
+    @bot.listen("on_guild_join")
+    async def on_guild_join_sync(_guild):
+        if is_remote_sync_enabled():
+            await send_heartbeat(bot)
+
+    @bot.listen("on_guild_remove")
+    async def on_guild_remove_sync(_guild):
+        if is_remote_sync_enabled():
+            await send_heartbeat(bot)
 
     @bot.listen("on_message")
     async def on_message_autodelete(message):
@@ -53,4 +94,3 @@ def register_lifecycle(bot):
         await handle_raw_autodelete_message_edit(bot, payload)
 
     return leaderboard_scheduler
-

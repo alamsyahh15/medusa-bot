@@ -33,10 +33,14 @@ from .config import (
     ROBLOX_GROUP_IDS,
     ROBLOX_USER_LOOKUP_API,
     delete_sticky_config,
+    get_admin_fee_rate,
     get_autodelete_config,
+    get_calc_min_robux,
+    get_calc_rates,
     get_dm_order_session,
     get_guild_config,
     get_order_role_ids,
+    get_remote_roblox_groups,
     get_sticky_config,
     load_config,
     save_dm_order_session,
@@ -118,7 +122,7 @@ def calculate_qris_admin_fee(nominal: Union[int, float]) -> int:
         base_amount = 0
     if not base_amount:
         return 0
-    return math.ceil(base_amount * ADMIN_FEE_RATE)
+    return math.ceil(base_amount * get_admin_fee_rate())
 
 
 def calculate_qris_total_with_admin_fee(nominal: Union[int, float]) -> int:
@@ -203,6 +207,24 @@ def get_configured_roblox_groups(config_type: str = "community") -> list:
     """
     groups = []
     seen = set()
+
+    # Prioritize remote Roblox groups managed from MedusaBlox Control Plane if configured
+    remote_groups = get_remote_roblox_groups(config_type=config_type)
+    if remote_groups:
+        for item in remote_groups:
+            if isinstance(item, dict) and item.get("group_id"):
+                gid = str(item["group_id"]).strip()
+                name = str(item["name"]).strip() if item.get("name") else None
+                duration = int(item.get("min_days", item.get("duration", 3)))
+                if gid and gid not in seen:
+                    seen.add(gid)
+                    groups.append({
+                        "group_id": gid,
+                        "name": name,
+                        "min_days": duration,
+                    })
+        if groups:
+            return groups
 
     if config_type == "reseller":
         json_env_file = os.getenv("RESELLER_GROUPS_FILE")
@@ -497,6 +519,12 @@ def parse_calc_value(raw_value: str):
 
 
 def build_calc_usage_embed() -> discord.Embed:
+    rates = get_calc_rates()
+    min_robux = get_calc_min_robux()
+    rate_lines = [
+        f"`{CALC_TYPE_LABELS[t]}` = {format_rupiah(rates.get(t, CALC_RATES[t]))} / 1.000 Robux"
+        for t in CALC_TYPE_ORDER
+    ]
     embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x1A1F5E)
     embed.description = (
         "**Robux -> IDR**\n"
@@ -511,12 +539,7 @@ def build_calc_usage_embed() -> discord.Embed:
     )
     embed.add_field(
         name="Rate",
-        value=(
-            "`Instant Group` = Rp 147.000 / 1.000 Robux\n"
-            "`Gamepass` = Rp 135.000 / 1.000 Robux\n"
-            "`Gig` = Rp 115.000 / 1.000 Robux\n"
-            "`Send` = Rp 152.000 / 1.000 Robux"
-        ),
+        value="\n".join(rate_lines),
         inline=False,
     )
     embed.add_field(
@@ -524,17 +547,20 @@ def build_calc_usage_embed() -> discord.Embed:
         value="`/calc value:500`\n`/calc value:15k`\n`/calc value:100rb`",
         inline=False,
     )
-    embed.set_footer(text=f"Semua metode dihitung sekaligus • Minimum: {CALC_MIN_ROBUX} Robux")
+    embed.set_footer(text=f"Semua metode dihitung sekaligus • Minimum: {min_robux} Robux")
     return embed
 
 
 def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
+    rates = get_calc_rates()
+    min_robux = get_calc_min_robux()
+
     if calc_mode == "robux":
         embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x2ECC71)
         embed.description = f"**{amount:,} Robux -> IDR**".replace(",", ".")
         result_lines = []
         for calc_type in CALC_TYPE_ORDER:
-            rate = CALC_RATES[calc_type]
+            rate = rates.get(calc_type, CALC_RATES[calc_type])
             total_idr = math.ceil(amount * rate / 1000)
             rate_per_robux = math.ceil(rate / 1000)
             result_lines.append(
@@ -549,11 +575,11 @@ def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
     embed.description = f"**{format_rupiah(amount)} -> Robux**"
     result_lines = []
     for calc_type in CALC_TYPE_ORDER:
-        rate = CALC_RATES[calc_type]
-        total_robux = math.floor(amount * 1000 / rate)
+        rate = rates.get(calc_type, CALC_RATES[calc_type])
+        total_robux = math.floor(amount * 1000 / rate) if rate > 0 else 0
         suffix = ""
-        if total_robux < CALC_MIN_ROBUX:
-            suffix = f" • minimum {CALC_MIN_ROBUX}"
+        if total_robux < min_robux:
+            suffix = f" • minimum {min_robux}"
         result_lines.append(
             f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
             f"> **{total_robux:,} Robux**{suffix}".replace(",", ".")
