@@ -12,7 +12,12 @@ from .config import (
 )
 from .lifecycle import register_lifecycle
 from .rating import RatingRequestView
-from .remote_sync import attach_remote_sync, is_remote_sync_enabled, pull_remote_config
+from .remote_sync import (
+    attach_remote_sync,
+    bootstrap_local_config_to_remote,
+    is_remote_sync_enabled,
+    pull_remote_config,
+)
 from .stock import StockNotifView
 from .slash_commands import register_slash_commands
 
@@ -32,6 +37,7 @@ class QRISBot(commands.Bot):
         self.http_session = aiohttp.ClientSession(timeout=timeout)
         attach_remote_sync(self)
         if is_remote_sync_enabled():
+            await bootstrap_local_config_to_remote(self.http_session)
             await pull_remote_config(self.http_session, force=True)
         self.add_view(RatingRequestView())
         self.add_view(StockNotifView())

@@ -1,4 +1,6 @@
 import asyncio
+import json
+import os
 from typing import Optional
 
 import aiohttp
@@ -8,11 +10,105 @@ from .config import (
     DISCORD_BOT_API_KEY,
     MEDUSABLOX_CONFIG_API_URL,
     apply_remote_config_payload,
+    load_config,
+    load_merchant_config,
     register_sync_callback,
 )
-from .stock import apply_remote_stock_info
+from .stock import STOCK_INFO_FILE, apply_remote_stock_info
 
 _CURRENT_CONFIG_VERSION: Optional[str] = None
+
+
+def _stringify_snowflakes(obj):
+    if isinstance(obj, dict):
+        return {str(k): _stringify_snowflakes(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_stringify_snowflakes(item) for item in obj]
+    if isinstance(obj, int) and not isinstance(obj, bool) and obj >= 10**14:
+        return str(obj)
+    return obj
+
+
+def _read_optional_json_file(paths: list[Optional[str]]):
+    for p in paths:
+        if p and os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                continue
+    return None
+
+
+async def bootstrap_local_config_to_remote(session: Optional[aiohttp.ClientSession]) -> bool:
+    """
+    Non-destructive startup bootstrap: pushes existing VPS local JSON configs
+    (config.json, merchant_config.json, stock_info.json, community/reseller groups)
+    to fill any empty fields on MedusaBlox Dashboard before pulling remote config.
+    """
+    if not is_remote_sync_enabled() or session is None:
+        return False
+
+    payload = {}
+
+    local_cfg = load_config()
+    guild_entries = {
+        str(k): _stringify_snowflakes(v)
+        for k, v in local_cfg.items()
+        if not str(k).startswith("__") and isinstance(v, dict)
+    }
+    if guild_entries:
+        payload["config_json"] = guild_entries
+
+    local_merchants = load_merchant_config()
+    if isinstance(local_merchants, dict) and local_merchants:
+        payload["merchant_config_json"] = local_merchants
+
+    if os.path.exists(STOCK_INFO_FILE):
+        stock_data = _read_optional_json_file([STOCK_INFO_FILE])
+        if isinstance(stock_data, dict):
+            payload["stock_info_json"] = _stringify_snowflakes(stock_data)
+
+    community_groups = _read_optional_json_file([
+        os.getenv("COMMUNITY_GROUPS_FILE"),
+        os.getenv("ROBLOX_GROUPS_FILE"),
+        "community_groups.json",
+        "roblox_groups.json",
+    ])
+    if isinstance(community_groups, list) and community_groups:
+        payload["community_groups_json"] = community_groups
+
+    reseller_groups = _read_optional_json_file([
+        os.getenv("RESELLER_GROUPS_FILE"),
+        "reseller_groups.json",
+    ])
+    if isinstance(reseller_groups, list) and reseller_groups:
+        payload["reseller_groups_json"] = reseller_groups
+
+    if not payload:
+        return False
+
+    url = f"{MEDUSABLOX_CONFIG_API_URL}/bootstrap"
+    try:
+        async with session.post(
+            url,
+            headers=_auth_headers({"Content-Type": "application/json"}),
+            json=payload,
+        ) as resp:
+            if resp.status == 200:
+                body = await resp.json()
+                data = body.get("data") if isinstance(body, dict) else {}
+                if isinstance(data, dict) and data.get("changed"):
+                    print(
+                        f"🚀 Bootstrap VPS JSON -> MedusaBlox selesai "
+                        f"(guilds={data.get('bootstrapped_guilds', 0)}, products={data.get('bootstrapped_products', 0)})"
+                    )
+                return True
+            print(f"⚠️ Bootstrap local JSON HTTP {resp.status}")
+            return False
+    except Exception as e:
+        print(f"⚠️ Bootstrap local JSON skipped: {e}")
+        return False
 
 
 def is_remote_sync_enabled() -> bool:

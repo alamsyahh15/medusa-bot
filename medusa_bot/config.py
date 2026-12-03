@@ -169,6 +169,27 @@ def save_config(config: dict):
     _atomic_write_json(CONFIG_FILE, config)
 
 
+def _guild_has_meaningful_config(cfg: Optional[dict]) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    if (
+        cfg.get("static_qris")
+        or cfg.get("merchant_name")
+        or cfg.get("foreigner_static_qris")
+        or cfg.get("lb_channel_id")
+        or cfg.get("rating_log_channel_id")
+        or cfg.get("order_role_ids")
+        or cfg.get("order_role_id")
+        or cfg.get("autodelete_url_enabled")
+        or cfg.get("autodelete_whitelist_role_ids")
+    ):
+        return True
+    for k, v in cfg.items():
+        if str(k).startswith("sticky_") and isinstance(v, dict) and v.get("channel_id"):
+            return True
+    return False
+
+
 def apply_remote_config_payload(payload: dict) -> Optional[dict]:
     """
     Merges remote config payload from MedusaBlox Laravel API into in-memory caches
@@ -213,76 +234,90 @@ def apply_remote_config_payload(payload: dict) -> Optional[dict]:
             if isinstance(g.get("reseller_groups"), list):
                 _REMOTE_GLOBAL_STATE["reseller_groups"] = g["reseller_groups"]
 
-        # 2. Guild configs (preserve local ephemeral __meta__, __rating_sessions__, __dm_order_sessions__)
+        # 2. Guild configs (preserve local ephemeral keys and never wipe populated local config with empty remote rows)
         remote_guilds = payload.get("guilds")
         if isinstance(remote_guilds, dict):
             current = load_config()
-            next_config = {}
-            for k, v in current.items():
-                if str(k).startswith("__"):
-                    next_config[k] = v
+            if not remote_guilds and any(
+                not str(k).startswith("__") and _guild_has_meaningful_config(v)
+                for k, v in current.items()
+            ):
+                # Remote DB has no guilds configured yet; keep existing local config intact
+                pass
+            else:
+                next_config = {}
+                for k, v in current.items():
+                    if str(k).startswith("__"):
+                        next_config[k] = v
 
-            for guild_key, gcfg in remote_guilds.items():
-                if not isinstance(gcfg, dict):
-                    continue
-                normalized = dict(gcfg)
-                # Normalize numeric Snowflake IDs expected by existing discord.py handlers
-                for id_field in ("lb_channel_id", "lb_message_id", "rating_log_channel_id", "autodelete_automod_rule_id"):
-                    if normalized.get(id_field) is not None:
-                        try:
-                            normalized[id_field] = int(normalized[id_field])
-                        except (TypeError, ValueError):
-                            normalized.pop(id_field, None)
-                for list_field in ("order_role_ids", "autodelete_whitelist_role_ids"):
-                    if isinstance(normalized.get(list_field), list):
-                        parsed_ids = []
-                        for rid in normalized[list_field]:
+                for guild_key, gcfg in remote_guilds.items():
+                    if not isinstance(gcfg, dict):
+                        continue
+                    normalized = dict(gcfg)
+                    # Normalize numeric Snowflake IDs expected by existing discord.py handlers
+                    for id_field in ("lb_channel_id", "lb_message_id", "rating_log_channel_id", "autodelete_automod_rule_id"):
+                        if normalized.get(id_field) is not None:
                             try:
-                                parsed_ids.append(int(rid))
+                                normalized[id_field] = int(normalized[id_field])
                             except (TypeError, ValueError):
-                                continue
-                        normalized[list_field] = parsed_ids
-                for sk, sv in list(normalized.items()):
-                    if str(sk).startswith("sticky_") and isinstance(sv, dict):
-                        st_copy = dict(sv)
-                        if st_copy.get("channel_id") is not None:
-                            try:
-                                st_copy["channel_id"] = int(st_copy["channel_id"])
-                            except (TypeError, ValueError):
-                                st_copy["channel_id"] = None
-                        if st_copy.get("message_id") is not None:
-                            try:
-                                st_copy["message_id"] = int(st_copy["message_id"])
-                            except (TypeError, ValueError):
-                                st_copy["message_id"] = None
-                        # Preserve local live sticky message_id if remote did not specify one
-                        local_existing_sticky = (
-                            current.get(str(guild_key), {}).get(sk)
-                            if isinstance(current.get(str(guild_key)), dict)
-                            else None
-                        )
-                        if (
-                            st_copy.get("message_id") is None
-                            and isinstance(local_existing_sticky, dict)
-                            and local_existing_sticky.get("channel_id") == st_copy.get("channel_id")
-                            and local_existing_sticky.get("message_id")
-                        ):
-                            st_copy["message_id"] = local_existing_sticky["message_id"]
-                        normalized[sk] = st_copy
-                # Preserve local live lb_message_id if channel did not change
-                local_g = current.get(str(guild_key))
-                if (
-                    isinstance(local_g, dict)
-                    and normalized.get("lb_channel_id")
-                    and not normalized.get("lb_message_id")
-                    and local_g.get("lb_channel_id") == normalized.get("lb_channel_id")
-                    and local_g.get("lb_message_id")
-                ):
-                    normalized["lb_message_id"] = local_g["lb_message_id"]
+                                normalized.pop(id_field, None)
+                    for list_field in ("order_role_ids", "autodelete_whitelist_role_ids"):
+                        if isinstance(normalized.get(list_field), list):
+                            parsed_ids = []
+                            for rid in normalized[list_field]:
+                                try:
+                                    parsed_ids.append(int(rid))
+                                except (TypeError, ValueError):
+                                    continue
+                            normalized[list_field] = parsed_ids
+                    for sk, sv in list(normalized.items()):
+                        if str(sk).startswith("sticky_") and isinstance(sv, dict):
+                            st_copy = dict(sv)
+                            if st_copy.get("channel_id") is not None:
+                                try:
+                                    st_copy["channel_id"] = int(st_copy["channel_id"])
+                                except (TypeError, ValueError):
+                                    st_copy["channel_id"] = None
+                            if st_copy.get("message_id") is not None:
+                                try:
+                                    st_copy["message_id"] = int(st_copy["message_id"])
+                                except (TypeError, ValueError):
+                                    st_copy["message_id"] = None
+                            local_existing_sticky = (
+                                current.get(str(guild_key), {}).get(sk)
+                                if isinstance(current.get(str(guild_key)), dict)
+                                else None
+                            )
+                            if (
+                                st_copy.get("message_id") is None
+                                and isinstance(local_existing_sticky, dict)
+                                and local_existing_sticky.get("channel_id") == st_copy.get("channel_id")
+                                and local_existing_sticky.get("message_id")
+                            ):
+                                st_copy["message_id"] = local_existing_sticky["message_id"]
+                            normalized[sk] = st_copy
 
-                next_config[str(guild_key)] = normalized
+                    local_g = current.get(str(guild_key))
+                    if (
+                        isinstance(local_g, dict)
+                        and normalized.get("lb_channel_id")
+                        and not normalized.get("lb_message_id")
+                        and local_g.get("lb_channel_id") == normalized.get("lb_channel_id")
+                        and local_g.get("lb_message_id")
+                    ):
+                        normalized["lb_message_id"] = local_g["lb_message_id"]
 
-            save_config(next_config)
+                    # Guard: if remote guild row has no meaningful settings yet (e.g. freshly created by heartbeat)
+                    # while local config.json already has settings, preserve local config instead of wiping it.
+                    if not _guild_has_meaningful_config(normalized) and _guild_has_meaningful_config(local_g):
+                        merged_local = dict(local_g)
+                        if normalized.get("rating_order_counter", 0) > merged_local.get("rating_order_counter", 0):
+                            merged_local["rating_order_counter"] = normalized["rating_order_counter"]
+                        next_config[str(guild_key)] = merged_local
+                    else:
+                        next_config[str(guild_key)] = normalized
+
+                save_config(next_config)
 
         # 3. Merchant catalog
         remote_merchants = payload.get("merchants")
