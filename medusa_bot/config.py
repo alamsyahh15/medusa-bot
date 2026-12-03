@@ -415,20 +415,24 @@ def delete_guild_config(guild_id: int):
 
 def set_leaderboard_config(guild_id: int, channel_id: int, message_id: int = None):
     config = load_config()
-    if str(guild_id) not in config:
-        config[str(guild_id)] = {}
-    config[str(guild_id)]["lb_channel_id"] = channel_id
+    guild_key = str(guild_id)
+    if guild_key not in config:
+        config[guild_key] = {}
+    prev_channel_id = config[guild_key].get("lb_channel_id")
+    config[guild_key]["lb_channel_id"] = channel_id
     if message_id:
-        config[str(guild_id)]["lb_message_id"] = message_id
+        config[guild_key]["lb_message_id"] = message_id
     save_config(config)
-    emit_bot_sync(
-        "guild",
-        {
-            "lb_channel_id": str(channel_id),
-            "lb_message_id": str(message_id) if message_id else None,
-        },
-        guild_id=guild_id,
-    )
+    # Only push to Laravel when the configured channel actually changed (avoid 5-min scheduler noise)
+    if str(prev_channel_id or "") != str(channel_id):
+        emit_bot_sync(
+            "guild",
+            {
+                "lb_channel_id": str(channel_id),
+                "lb_message_id": str(message_id) if message_id else None,
+            },
+            guild_id=guild_id,
+        )
 
 
 def delete_leaderboard_config(guild_id: int):
@@ -842,6 +846,7 @@ def set_sticky_config(
     current = config[guild_key].get(key)
     if not isinstance(current, dict):
         current = {}
+    prev_channel_id = current.get("channel_id")
     current["channel_id"] = int(channel_id)
     current["message_id"] = int(message_id) if message_id else None
     if extra and isinstance(extra, dict):
@@ -849,14 +854,16 @@ def set_sticky_config(
     config[guild_key][key] = current
     save_config(config)
 
-    sync_copy = dict(current)
-    sync_copy["channel_id"] = str(current["channel_id"])
-    sync_copy["message_id"] = str(current["message_id"]) if current.get("message_id") else None
-    emit_bot_sync(
-        "guild",
-        {"sticky_update": {"type": sticky_type, "config": sync_copy}},
-        guild_id=guild_id,
-    )
+    # Only push to Laravel when the sticky channel itself changes (ignore routine message_id refreshes on chat)
+    if str(prev_channel_id or "") != str(int(channel_id)) or (extra and isinstance(extra, dict)):
+        sync_copy = dict(current)
+        sync_copy["channel_id"] = str(current["channel_id"])
+        sync_copy["message_id"] = str(current["message_id"]) if current.get("message_id") else None
+        emit_bot_sync(
+            "guild",
+            {"sticky_update": {"type": sticky_type, "config": sync_copy}},
+            guild_id=guild_id,
+        )
     return current
 
 
