@@ -111,6 +111,7 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
     allowed, reason = should_ai_respond_now(message.guild.id, ticket, daily_usage)
 
     if not allowed:
+        print(f"ℹ️ [AI CS] skip ch={message.channel.id} user={message.author} reason={reason}")
         if reason == "TURN_LIMIT_EXCEEDED":
             await escalate_ticket(
                 bot,
@@ -124,6 +125,7 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
             await message.channel.send(build_static_fallback_message(reason, ticket_cfg))
         return True
 
+    print(f"⏳ [AI CS] enqueue ch={message.channel.id} user={message.author} trigger={reason}")
     debouncer: Optional[ChannelMessageDebouncer] = getattr(bot, "ticket_debouncer", None)
     if debouncer is not None:
         debouncer.enqueue(message.channel.id, content, context=message)
@@ -203,6 +205,7 @@ async def process_debounced_customer_message(
                         channel=channel,
                         ticket=ticket,
                     )
+                    print(f"🛠️ [AI CS] tool ch={channel_id} name={call.name} ok={res.get('ok')}")
                     tool_results.append((call, res))
 
                 extra_turns.extend(build_tool_result_turns(provider, resp.raw_turn, tool_results))
@@ -222,6 +225,10 @@ async def process_debounced_customer_message(
 
     est_cost = estimate_cost_usd(model_name, total_prompt_tokens, total_completion_tokens)
     await store.record_ai_usage(channel_id, total_prompt_tokens, total_completion_tokens, est_cost)
+    print(
+        f"🤖 [AI CS] replied ch={channel_id} provider={provider} model={model_name} "
+        f"in={total_prompt_tokens} out={total_completion_tokens} cost=${est_cost:.5f}"
+    )
 
     # Final safety check: if admin replied while LLM was thinking, drop AI message to avoid collision
     fresh_ticket = await store.get_ticket(channel_id)
