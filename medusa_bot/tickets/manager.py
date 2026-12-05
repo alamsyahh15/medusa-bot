@@ -287,7 +287,9 @@ async def issue_qris_for_ticket_draft(
     embed.set_image(url=f"attachment://{filename}")
     embed.set_footer(text=f"Merchant: {merchant_name} • Revisi #{rev_no}" + (f" • {order_number}" if order_number else ""))
 
-    sent_msg = await channel.send(embed=embed, file=file)
+    from .views import TicketQrisActionView
+
+    sent_msg = await channel.send(embed=embed, file=file, view=TicketQrisActionView())
     store = get_ticket_store()
     updated_draft = await store.upsert_draft(
         channel.id,
@@ -530,8 +532,10 @@ async def create_ticket_channel(
     if draft_updates:
         confirm_note = (
             (f"⚠️ {quote_note}\n\n" if quote_note else "")
-            + "Cek kembali detail pesanan di atas ya kak. Jika sudah benar, klik **✅ Konfirmasi & Buat Order** "
-            "(atau balas `benar` / `lanjut` di chat). Ingin ubah nominal? Klik **✏️ Ubah Order** atau tulis di chat."
+            + "Cek kembali detail pesanan di atas ya kak:\n"
+            + "• Sudah benar? Klik **✅ Konfirmasi & Buat Order** (atau **Reply** pesan ini ketik `benar`).\n"
+            + "• Mau ubah nominal/metode? Klik **✏️ Ubah Order**.\n"
+            + "• Ada pertanyaan untuk AI CS? Klik **💬 Tanya / Chat AI** atau **Reply** pesan bot ini."
         )
         embeds_to_send.append(
             build_draft_summary_embed(
@@ -559,35 +563,52 @@ async def handle_proof_upload(
     ticket: dict,
     image_url: str,
 ) -> None:
+    await handle_proof_upload_from_url(
+        bot=bot,
+        channel=message.channel,
+        author=message.author,
+        ticket=ticket,
+        image_url=image_url,
+    )
+
+
+async def handle_proof_upload_from_url(
+    bot,
+    channel: discord.TextChannel,
+    author: discord.abc.User,
+    ticket: dict,
+    image_url: str,
+) -> None:
     """
-    Hard guardrail: When payment proof image arrives, lock draft immediately,
-    pause AI, and ping human admin with structured summary. AI NEVER marks paid/done.
+    Hard guardrail: When payment proof image arrives (via message attachment OR modal file upload),
+    lock draft immediately, pause AI, and ping human admin with structured summary.
+    AI NEVER marks paid/done.
     """
     store = get_ticket_store()
     debouncer = getattr(bot, "ticket_debouncer", None)
     if debouncer:
-        debouncer.cancel_channel(message.channel.id)
+        debouncer.cancel_channel(channel.id)
 
     draft = await store.upsert_draft(
-        message.channel.id,
+        channel.id,
         payment_proof_url=image_url,
         qris_status="LOCKED",
         is_locked=1,
     )
     updated_ticket = await store.update_ticket(
-        message.channel.id,
+        channel.id,
         status="PROOF_UPLOADED",
         ai_paused=1,
         escalated_reason="Bukti pembayaran diterima (menunggu verifikasi admin)",
     )
     await store.append_message(
-        message.channel.id,
+        channel.id,
         "user",
         f"[Upload Bukti Pembayaran] {image_url}",
-        author_name=str(message.author),
+        author_name=str(author),
     )
 
-    role_mentions = " ".join(r.mention for r in get_order_roles(message.guild))
+    role_mentions = " ".join(r.mention for r in get_order_roles(channel.guild))
     summary_embed = build_draft_summary_embed(
         updated_ticket or ticket,
         draft,
@@ -598,8 +619,9 @@ async def handle_proof_upload(
             "Admin akan memverifikasi mutasi pembayaran dan memproses pengiriman Robux."
         ),
     )
-    await message.channel.send(
-        content=f"Terima kasih kak {message.author.mention}! Bukti pembayaran sudah kami terima dan masuk antrean verifikasi admin. {role_mentions}".strip(),
+    summary_embed.set_image(url=image_url)
+    await channel.send(
+        content=f"Terima kasih kak {author.mention}! Bukti pembayaran sudah kami terima dan masuk antrean verifikasi admin. {role_mentions}".strip(),
         embed=summary_embed,
     )
 

@@ -10,6 +10,7 @@ from ..config import (
     get_ticket_ai_config,
 )
 from ..helpers import (
+    extract_modal_attachment,
     extract_modal_values,
     log_debug,
     parse_robux_amount_input,
@@ -23,6 +24,7 @@ from .manager import (
     confirm_and_create_ticket_order,
     create_ticket_channel,
     escalate_ticket,
+    handle_proof_upload_from_url,
     is_staff_member,
     normalize_order_method,
     supersede_previous_qris_message,
@@ -31,6 +33,8 @@ from .store import get_ticket_store
 
 MODAL_OPEN_TICKET_ID = "medusa_modal:open_ticket"
 MODAL_REVISE_TICKET_ID = "medusa_modal:revise_ticket"
+MODAL_ASK_AI_ID = "medusa_modal:ticket_ask_ai"
+MODAL_TICKET_PROOF_ID = "medusa_modal:ticket_upload_proof"
 
 
 def _format_rate_k(rate_per_1k: int) -> str:
@@ -217,6 +221,76 @@ async def open_ticket_order_modal(
         await bot.http.request(route, json=fallback_payload)
 
 
+async def open_ask_ai_modal(bot, interaction: discord.Interaction) -> None:
+    route = discord.http.Route(
+        "POST",
+        "/interactions/{interaction_id}/{interaction_token}/callback",
+        interaction_id=interaction.id,
+        interaction_token=interaction.token,
+    )
+    payload = {
+        "type": 9,
+        "data": {
+            "custom_id": MODAL_ASK_AI_ID,
+            "title": "Tanya / Chat AI CS MedusaBlox",
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 4,
+                            "custom_id": "message",
+                            "label": "Pesan / Pertanyaan / Revisi Order",
+                            "style": 2,  # Paragraph
+                            "placeholder": "Contoh: 'oke benar buatkan ordernya' atau 'ubah ke 1500 robux' atau 'stok gamepass aman?'",
+                            "required": True,
+                            "min_length": 1,
+                            "max_length": 600,
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    await bot.http.request(route, json=payload)
+
+
+async def open_ticket_proof_modal(bot, interaction: discord.Interaction) -> bool:
+    route = discord.http.Route(
+        "POST",
+        "/interactions/{interaction_id}/{interaction_token}/callback",
+        interaction_id=interaction.id,
+        interaction_token=interaction.token,
+    )
+    payload = {
+        "type": 9,
+        "data": {
+            "custom_id": MODAL_TICKET_PROOF_ID,
+            "title": "Upload Bukti Pembayaran",
+            "components": [
+                {
+                    "type": 18,  # Label
+                    "label": "Screenshot Bukti Pembayaran",
+                    "description": "Pilih file gambar bukti transfer QRIS (.png/.jpg/.webp)",
+                    "component": {
+                        "type": 19,  # FileUpload
+                        "custom_id": "proof_image",
+                        "min_values": 1,
+                        "max_values": 1,
+                        "required": True,
+                    },
+                }
+            ],
+        },
+    }
+    try:
+        await bot.http.request(route, json=payload)
+        return True
+    except Exception as e:
+        log_debug("ticket.proof_modal_fallback", error=str(e))
+        return False
+
+
 async def handle_ticket_modal_submit(
     bot,
     interaction: discord.Interaction,
@@ -224,9 +298,55 @@ async def handle_ticket_modal_submit(
     data: dict,
 ) -> bool:
     """
-    Processes MODAL_OPEN_TICKET_ID and MODAL_REVISE_TICKET_ID deterministically (0 AI tokens).
+    Processes all Ticket & AI modals (100% works WITHOUT Message Content Intent).
     Returns True if handled.
     """
+    if custom_id == MODAL_ASK_AI_ID:
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+            await interaction.response.send_message("❌ Gunakan tombol ini di dalam channel ticket.", ephemeral=True)
+            return True
+        values = extract_modal_values(data)
+        user_text = (values.get("message") or "").strip()
+        await interaction.response.defer(ephemeral=True)
+        from ..ai.agent import handle_direct_modal_ai_chat
+
+        ok, feedback = await handle_direct_modal_ai_chat(bot, interaction.channel, interaction.user, user_text)
+        prefix = "✅ " if ok else "❌ "
+        await interaction.followup.send(f"{prefix}{feedback}", ephemeral=True)
+        return True
+
+    if custom_id == MODAL_TICKET_PROOF_ID:
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+            await interaction.response.send_message("❌ Gunakan tombol ini di dalam channel ticket.", ephemeral=True)
+            return True
+        att_data = extract_modal_attachment(data)
+        if not att_data:
+            await interaction.response.send_message("❌ File gambar bukti pembayaran tidak ditemukan.", ephemeral=True)
+            return True
+        content_type = (att_data.get("content_type") or "").lower()
+        filename = (att_data.get("filename") or "").lower()
+        image_url = att_data.get("url") or att_data.get("proxy_url")
+        if not image_url or (
+            not content_type.startswith("image/")
+            and not filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+        ):
+            await interaction.response.send_message(
+                "❌ File harus berupa gambar (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`).",
+                ephemeral=True,
+            )
+            return True
+
+        store = get_ticket_store()
+        ticket = await store.get_ticket(interaction.channel.id)
+        if not ticket:
+            await interaction.response.send_message("❌ Ticket tidak ditemukan.", ephemeral=True)
+            return True
+
+        await interaction.response.defer(ephemeral=True)
+        await handle_proof_upload_from_url(bot, interaction.channel, interaction.user, ticket, image_url)
+        await interaction.followup.send("✅ Bukti pembayaran berhasil dikirim ke admin!", ephemeral=True)
+        return True
+
     if custom_id not in (MODAL_OPEN_TICKET_ID, MODAL_REVISE_TICKET_ID):
         return False
 
@@ -454,6 +574,32 @@ class TicketControlView(discord.ui.View):
         )
 
     @discord.ui.button(
+        label="Tanya / Chat AI",
+        emoji="💬",
+        style=discord.ButtonStyle.primary,
+        custom_id="medusa:ticket:ask_ai",
+        row=0,
+    )
+    async def ask_ai_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await open_ask_ai_modal(interaction.client, interaction)
+
+    @discord.ui.button(
+        label="Upload Bukti",
+        emoji="📸",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:upload_proof",
+        row=0,
+    )
+    async def upload_proof_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        opened = await open_ticket_proof_modal(interaction.client, interaction)
+        if not opened:
+            bot_mention = interaction.client.user.mention if interaction.client.user else "@MedusaBot"
+            await interaction.response.send_message(
+                f"📸 Silakan **Reply** pesan QRIS / tag {bot_mention} sambil melampirkan screenshot bukti bayar ya kak.",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(
         label="Panggil Admin",
         emoji="🙋",
         style=discord.ButtonStyle.secondary,
@@ -534,4 +680,49 @@ class TicketControlView(discord.ui.View):
             channel=interaction.channel,
             closed_by=interaction.user,
             reason=f"Ditutup via tombol oleh {interaction.user}",
+        )
+
+
+class TicketQrisActionView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Upload Bukti Bayar",
+        emoji="📸",
+        style=discord.ButtonStyle.success,
+        custom_id="medusa:ticket:qris_upload_proof",
+    )
+    async def qris_upload_proof_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        opened = await open_ticket_proof_modal(interaction.client, interaction)
+        if not opened:
+            bot_mention = interaction.client.user.mention if interaction.client.user else "@MedusaBot"
+            await interaction.response.send_message(
+                f"📸 Silakan **Reply** pesan QRIS ini / tag {bot_mention} sambil melampirkan screenshot bukti bayar ya kak.",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(
+        label="Ubah Nominal",
+        emoji="✏️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:qris_revise_order",
+    )
+    async def qris_revise_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+            return
+        store = get_ticket_store()
+        draft = await store.get_draft(interaction.channel.id) or {}
+        if int(draft.get("is_locked") or 0) == 1:
+            await interaction.response.send_message(
+                "⚠️ Order sudah dikunci pasca bukti pembayaran.",
+                ephemeral=True,
+            )
+            return
+        await open_ticket_order_modal(
+            bot=interaction.client,
+            interaction=interaction,
+            custom_id=MODAL_REVISE_TICKET_ID,
+            title="Ubah Nominal / Detail Order",
+            defaults=draft,
         )

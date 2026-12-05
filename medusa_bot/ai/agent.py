@@ -1,4 +1,5 @@
 import asyncio
+import re
 from typing import Optional
 
 import discord
@@ -24,6 +25,15 @@ from .tools import TOOL_DEFINITIONS, execute_tool
 
 MAX_TOOL_ITERATIONS = 3
 RECENT_CONTEXT_LIMIT = 8
+_EMPTY_CONTENT_HINT_SENT: set[int] = set()
+
+
+def _strip_bot_mention(text: str, bot_user_id: Optional[int]) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned or not bot_user_id:
+        return cleaned
+    cleaned = re.sub(rf"<@!?{int(bot_user_id)}>", "", cleaned).strip()
+    return cleaned
 
 
 def attach_ticket_ai_runtime(bot) -> ChannelMessageDebouncer:
@@ -61,7 +71,7 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
     if not ticket or ticket.get("status") == "CLOSED":
         return False
 
-    content = (message.content or "").strip()
+    content = _strip_bot_mention(message.content or "", getattr(bot.user, "id", None))
     is_ticket_owner = str(message.author.id) == str(ticket.get("user_id"))
 
     # 1. Auto Human Takeover: when a staff/admin (OTHER than the ticket creator) replies,
@@ -101,8 +111,18 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
         if not message.attachments and not message.embeds:
             print(
                 f"⚠️ [AI CS] empty_content ch={message.channel.id} user={message.author} "
-                "(pastikan Message Content Intent aktif di Discord Developer Portal)"
+                "(Message Content Intent OFF — arahkan customer pakai tombol Chat AI / Reply pesan bot)"
             )
+            if message.channel.id not in _EMPTY_CONTENT_HINT_SENT:
+                _EMPTY_CONTENT_HINT_SENT.add(message.channel.id)
+                if len(_EMPTY_CONTENT_HINT_SENT) > 500:
+                    _EMPTY_CONTENT_HINT_SENT.clear()
+                bot_mention = bot.user.mention if getattr(bot, "user", None) else "@MedusaBot"
+                await message.channel.send(
+                    f"💡 Kak {message.author.mention}, supaya asisten AI bisa membaca pesanmu, "
+                    f"klik tombol **💬 Tanya / Chat AI** di atas atau **Reply** pesan bot ini / tag {bot_mention} ya! "
+                    "Untuk langsung buat order & QRIS, klik **✅ Konfirmasi & Buat Order**."
+                )
         return True
 
     await store.append_message(
@@ -141,6 +161,56 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
     else:
         await process_debounced_customer_message(bot, message.channel.id, content, message)
     return True
+
+
+async def handle_direct_modal_ai_chat(
+    bot,
+    channel: discord.TextChannel,
+    author: discord.abc.User,
+    text: str,
+) -> tuple[bool, str]:
+    """
+    Entry point for the '💬 Tanya / Chat AI' Modal button (works 100% WITHOUT Message Content Intent).
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False, "Pesan tidak boleh kosong."
+
+    store = get_ticket_store()
+    ticket = await store.get_ticket(channel.id)
+    if not ticket or ticket.get("status") == "CLOSED":
+        return False, "Channel ini bukan ticket aktif."
+
+    await channel.send(f"💬 **{author.display_name}:** {cleaned[:1800]}")
+    await store.append_message(channel.id, role="user", content=cleaned, author_name=str(author))
+    ticket = await store.update_ticket(channel.id, last_customer_msg_at=now_ts()) or ticket
+
+    daily_usage = await store.get_daily_usage()
+    allowed, reason = should_ai_respond_now(channel.guild.id, ticket, daily_usage)
+    if not allowed:
+        print(f"ℹ️ [AI CS] modal_skip ch={channel.id} user={author} reason={reason}")
+        if reason == "TURN_LIMIT_EXCEEDED":
+            await escalate_ticket(
+                bot,
+                channel,
+                reason="Batas percakapan AI per ticket tercapai (diteruskan ke admin)",
+                notify_customer=True,
+            )
+            return True, "Pesan dicatat & diteruskan ke admin."
+        if reason == "BUDGET_EXCEEDED":
+            ticket_cfg = get_ticket_ai_config(channel.guild.id)
+            await store.update_ticket(channel.id, ai_paused=1, paused_by="BUDGET_CAP")
+            await channel.send(build_static_fallback_message(reason, ticket_cfg))
+            return True, "Pesan dicatat (budget AI harian tercapai, diteruskan ke admin)."
+        if reason in ("INSIDE_WORK_HOURS", "WAITING_ADMIN_SLA", "MODE_OFF"):
+            return True, "Pesan terkirim ke ticket! Admin akan segera membalas (atau AI masuk otomatis jika admin belum membalas)."
+        if reason == "AI_PAUSED_HUMAN_TAKEOVER":
+            return True, "Pesan terkirim! Ticket ini sedang ditangani langsung oleh admin."
+        return True, f"Pesan terkirim ke ticket (status AI: `{reason}`)."
+
+    print(f"🚀 [AI CS] modal_direct ch={channel.id} user={author} trigger={reason}")
+    asyncio.create_task(process_debounced_customer_message(bot, channel.id, cleaned, None))
+    return True, "Pesan terkirim — AI CS sedang memproses jawabanmu..."
 
 
 async def process_debounced_customer_message(

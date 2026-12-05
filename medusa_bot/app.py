@@ -22,7 +22,7 @@ from .remote_sync import (
 from .stock import StockNotifView
 from .slash_commands import register_slash_commands
 from .tickets.store import get_ticket_store
-from .tickets.views import TicketControlView, TicketPanelView
+from .tickets.views import TicketControlView, TicketPanelView, TicketQrisActionView
 
 
 intents = discord.Intents.default()
@@ -48,6 +48,7 @@ class QRISBot(commands.Bot):
         self.add_view(StockNotifView())
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
+        self.add_view(TicketQrisActionView())
         should_sync, remaining_seconds = should_sync_slash_commands()
         if not should_sync:
             print(f"⏭️ Slash command sync dilewati untuk hindari rate limit. Coba lagi dalam {remaining_seconds} detik.")
