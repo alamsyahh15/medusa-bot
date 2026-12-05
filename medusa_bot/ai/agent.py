@@ -62,9 +62,12 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
         return False
 
     content = (message.content or "").strip()
+    is_ticket_owner = str(message.author.id) == str(ticket.get("user_id"))
 
-    # 1. Auto Human Takeover: whenever a staff/admin replies, immediately pause AI & cancel debounce
-    if is_staff_member(message.author, message.guild):
+    # 1. Auto Human Takeover: when a staff/admin (OTHER than the ticket creator) replies,
+    # immediately pause AI & cancel debounce. Allowing the ticket creator to chat even if
+    # they hold an admin role lets owners self-test tickets cleanly.
+    if is_staff_member(message.author, message.guild) and not is_ticket_owner:
         debouncer = getattr(bot, "ticket_debouncer", None)
         if debouncer:
             debouncer.cancel_channel(message.channel.id)
@@ -74,6 +77,7 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
             paused_by=str(message.author.id),
             last_admin_msg_at=now_ts(),
         )
+        print(f"🛑 [AI CS] human_takeover ch={message.channel.id} admin={message.author}")
         if content:
             await store.append_message(
                 message.channel.id,
@@ -84,7 +88,7 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
         return True
 
     # 2. Customer message inside ticket
-    if str(message.author.id) != str(ticket.get("user_id")):
+    if not is_ticket_owner:
         return True
 
     # Hard Guardrail: Payment proof image locks draft & notifies admin (AI never verifies transfers)
@@ -94,6 +98,11 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
         return True
 
     if not content:
+        if not message.attachments and not message.embeds:
+            print(
+                f"⚠️ [AI CS] empty_content ch={message.channel.id} user={message.author} "
+                "(pastikan Message Content Intent aktif di Discord Developer Portal)"
+            )
         return True
 
     await store.append_message(
