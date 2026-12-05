@@ -99,7 +99,8 @@ class LLMClient:
                         continue
                     body_text = await resp.text()
                     if resp.status >= 400:
-                        raise RuntimeError(f"LLM HTTP {resp.status}: {body_text[:300]}")
+                        compact_body = " ".join(body_text.split())[:400]
+                        raise RuntimeError(f"LLM HTTP {resp.status} ({url}): {compact_body}")
                     return json.loads(body_text)
             except Exception as e:
                 last_error = e
