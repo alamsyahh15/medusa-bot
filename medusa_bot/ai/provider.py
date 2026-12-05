@@ -118,13 +118,7 @@ class LLMClient:
         tool_defs: list[dict],
         extra_turns: list[Any],
     ) -> LLMResponse:
-        if AI_BASE_URL:
-            base = AI_BASE_URL
-        elif AI_API_KEY.startswith("AQ."):
-            # Vertex AI Express Mode API key uses global publishers/google endpoint
-            base = "https://aiplatform.googleapis.com/v1/publishers/google"
-        else:
-            base = "https://generativelanguage.googleapis.com/v1beta"
+        base = AI_BASE_URL or "https://generativelanguage.googleapis.com/v1beta"
         url = f"{base}/models/{model_name}:generateContent"
         headers = {
             "Content-Type": "application/json",
