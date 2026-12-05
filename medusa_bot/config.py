@@ -42,46 +42,28 @@ MEDUSABLOX_CONFIG_API_URL = os.getenv("MEDUSABLOX_CONFIG_API_URL", "").strip().r
 DISCORD_BOT_API_KEY = os.getenv("DISCORD_BOT_API_KEY", "").strip()
 BOT_CONFIG_SYNC_INTERVAL_SECONDS = max(15, int(os.getenv("BOT_CONFIG_SYNC_INTERVAL_SECONDS", "45")))
 
-# AI CS Agent Secrets (kept strictly in local VPS .env, never synced to DB)
-AI_API_KEY = (
-    os.getenv("AI_API_KEY", "").strip()
-    or os.getenv("GEMINI_API_KEY", "").strip()
-    or os.getenv("OPENAI_API_KEY", "").strip()
-)
-AI_BASE_URL = os.getenv("AI_BASE_URL", "").strip().rstrip("/")
-AI_HTTP_TIMEOUT_SECONDS = max(10, int(os.getenv("AI_HTTP_TIMEOUT_SECONDS", "30")))
-
-DEFAULT_AI_GLOBAL_CONFIG = {
-    "provider": os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
-    "model_name": os.getenv("AI_MODEL_NAME", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
-    "debounce_seconds": 5,
-    "max_wait_seconds": 12,
-    "max_turns_per_ticket": 15,
-    "daily_token_budget": 500000,
-    "system_tone": 'Ramah, singkat, jelas, sopan, Bahasa Indonesia santai (pakai "kak").',
-    "faq_knowledge_base": (
-        "MedusaBlox melayani top up Robux via Instant Group, Gamepass, GIG, dan Send.\n"
-        "- Jam operasional admin: 09:00-22:00 WIB. Di luar jam kerja, draft & QRIS tetap diproses, pengiriman Robux saat admin online.\n"
-        "- Instant Group wajib sudah join group sesuai minimal hari.\n"
-        "- Gamepass terkena pajak Roblox 30%.\n"
-        "- AI tidak boleh menjanjikan diskon tambahan atau mengonfirmasi lunas tanpa pengecekan admin."
-    ),
-}
-
 DEFAULT_TICKET_AI_CONFIG = {
     "enabled": False,
-    "mode": "ON_DUTY_FALLBACK",
+    "mode": "OFF",
     "timezone": "Asia/Jakarta",
-    "work_hours_start": "09:00",
+    "work_hours_start": "05:00",
     "work_hours_end": "22:00",
     "fallback_delay_seconds": 240,
     "ticket_category_id": None,
     "ticket_panel_channel_id": None,
     "ticket_log_channel_id": None,
+    "support_role_ids": [],
     "max_open_tickets_per_user": 2,
+    "panel_title": "🎫 Self-Order Robux — MedusaBlox",
+    "panel_description": (
+        "Mau top up Robux sat-set tanpa nunggu admin balas? Klik tombol **Buka Ticket Order** di bawah! ⚡\n"
+        "• Bisa input nominal pakai **Robux** atau **Rupiah (IDR)** — harga langsung kehitung otomatis\n"
+        "• Mau ubah nominal sebelum transfer? Tinggal klik **Ubah Order**, QRIS lama langsung dibatalkan otomatis\n"
+        "• Di luar jam admin tetap bisa order & bayar, Robux langsung diproses begitu admin online!"
+    ),
     "welcome_message": (
-        "Halo kak! Terima kasih sudah membuka ticket order MedusaBlox. "
-        "Silakan tulis jumlah Robux, metode (Instant Group / Gamepass / GIG / Send), dan username Roblox ya."
+        "Yo kak! 👋 Welcome di ticket self-order MedusaBlox. Cek detail pesanan kamu di bawah ya—"
+        "kalau udah pas tinggal klik **Konfirmasi & Buat Order**, scan QRIS, terus upload bukti TF. Sat-set anti ribet! ⚡"
     ),
 }
 
@@ -125,7 +107,6 @@ _REMOTE_GLOBAL_STATE: dict = {
     "discord_invite_url": MEDUSABLOX_DISCORD_INVITE_URL,
     "community_groups": [],
     "reseller_groups": [],
-    "ai_global_config": dict(DEFAULT_AI_GLOBAL_CONFIG),
 }
 _SYNC_CALLBACK: Optional[Callable[[str, dict, Optional[int]], None]] = None
 _SUPPRESS_SYNC_PUSH: bool = False
@@ -190,12 +171,19 @@ def get_remote_roblox_groups(config_type: str = "community") -> list:
     return copy.deepcopy(groups) if isinstance(groups, list) else []
 
 
-def get_ai_global_config() -> dict:
-    raw = _REMOTE_GLOBAL_STATE.get("ai_global_config")
-    merged = dict(DEFAULT_AI_GLOBAL_CONFIG)
-    if isinstance(raw, dict):
-        merged.update(raw)
-    return merged
+def _normalize_int_id_list(raw_list) -> list[int]:
+    if not isinstance(raw_list, list):
+        return []
+    seen = set()
+    result = []
+    for item in raw_list:
+        s = str(item or "").strip()
+        if s.isdigit():
+            val = int(s)
+            if val not in seen:
+                seen.add(val)
+                result.append(val)
+    return result
 
 
 def get_ticket_ai_config(guild_id: int) -> dict:
@@ -210,7 +198,16 @@ def get_ticket_ai_config(guild_id: int) -> dict:
             merged[id_key] = int(str(val).strip())
         else:
             merged[id_key] = None
+    merged["support_role_ids"] = _normalize_int_id_list(merged.get("support_role_ids"))
     return merged
+
+
+def get_ticket_support_role_ids(guild_id: int) -> list[int]:
+    cfg = get_ticket_ai_config(guild_id)
+    support_ids = cfg.get("support_role_ids") or []
+    if support_ids:
+        return list(support_ids)
+    return get_order_role_ids(guild_id)
 
 
 def set_ticket_ai_config(guild_id: int, updates: dict) -> dict:
@@ -224,13 +221,13 @@ def set_ticket_ai_config(guild_id: int, updates: dict) -> dict:
         if k in DEFAULT_TICKET_AI_CONFIG:
             current[k] = v
 
-    # Normalize Snowflakes as int in local memory, string in sync payload
     for id_key in ("ticket_category_id", "ticket_panel_channel_id", "ticket_log_channel_id"):
         val = current.get(id_key)
         if val is not None and str(val).strip().isdigit():
             current[id_key] = int(str(val).strip())
         else:
             current[id_key] = None
+    current["support_role_ids"] = _normalize_int_id_list(current.get("support_role_ids"))
 
     config[guild_key]["ticket_ai_config"] = current
     save_config(config)
@@ -238,6 +235,7 @@ def set_ticket_ai_config(guild_id: int, updates: dict) -> dict:
     sync_copy = dict(current)
     for id_key in ("ticket_category_id", "ticket_panel_channel_id", "ticket_log_channel_id"):
         sync_copy[id_key] = str(current[id_key]) if current.get(id_key) else None
+    sync_copy["support_role_ids"] = [str(rid) for rid in current.get("support_role_ids", [])]
 
     emit_bot_sync("guild", {"ticket_ai_config": sync_copy}, guild_id=guild_id)
     return current
@@ -331,10 +329,6 @@ def apply_remote_config_payload(payload: dict) -> Optional[dict]:
                 _REMOTE_GLOBAL_STATE["community_groups"] = g["community_groups"]
             if isinstance(g.get("reseller_groups"), list):
                 _REMOTE_GLOBAL_STATE["reseller_groups"] = g["reseller_groups"]
-            if isinstance(g.get("ai_global_config"), dict):
-                merged_ai = dict(DEFAULT_AI_GLOBAL_CONFIG)
-                merged_ai.update(g["ai_global_config"])
-                _REMOTE_GLOBAL_STATE["ai_global_config"] = merged_ai
 
         # 2. Guild configs (preserve local ephemeral keys and never wipe populated local config with empty remote rows)
         remote_guilds = payload.get("guilds")
@@ -408,6 +402,7 @@ def apply_remote_config_payload(payload: dict) -> Optional[dict]:
                                 tac[id_key] = int(str(val).strip())
                             else:
                                 tac[id_key] = None
+                        tac["support_role_ids"] = _normalize_int_id_list(tac.get("support_role_ids"))
                         normalized["ticket_ai_config"] = tac
 
                     local_g = current.get(str(guild_key))

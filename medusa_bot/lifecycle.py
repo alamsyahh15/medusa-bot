@@ -1,6 +1,5 @@
 from discord.ext import tasks
 
-from .ai import handle_ticket_message_event, run_sla_fallback_sweep
 from .config import (
     BOT_CONFIG_SYNC_INTERVAL_SECONDS,
     get_autodelete_config,
@@ -16,6 +15,7 @@ from .helpers import (
     sync_autodelete_automod_rule,
 )
 from .remote_sync import is_remote_sync_enabled, pull_remote_config, send_heartbeat
+from .tickets.manager import handle_ticket_channel_message
 
 
 def register_lifecycle(bot):
@@ -44,14 +44,6 @@ def register_lifecycle(bot):
     async def before_remote_heartbeat():
         await bot.wait_until_ready()
 
-    @tasks.loop(seconds=30)
-    async def ticket_sla_fallback_loop():
-        await run_sla_fallback_sweep(bot)
-
-    @ticket_sla_fallback_loop.before_loop
-    async def before_ticket_sla_fallback():
-        await bot.wait_until_ready()
-
     @bot.event
     async def on_ready():
         print(f"✅ Bot aktif sebagai {bot.user} (ID: {bot.user.id})")
@@ -68,10 +60,6 @@ def register_lifecycle(bot):
             if not remote_heartbeat_loop.is_running():
                 remote_heartbeat_loop.start()
                 print("✅ Remote heartbeat dimulai (interval 5m)")
-
-        if not ticket_sla_fallback_loop.is_running():
-            ticket_sla_fallback_loop.start()
-            print("✅ Ticket AI SLA fallback watcher dimulai (interval 30s)")
 
         for guild in bot.guilds:
             cfg = get_autodelete_config(guild.id)
@@ -94,7 +82,7 @@ def register_lifecycle(bot):
         if message and message.guild is None:
             await handle_dm_payment_message(bot, message)
             return
-        handled_ticket = await handle_ticket_message_event(bot, message)
+        handled_ticket = await handle_ticket_channel_message(bot, message)
         if handled_ticket:
             return
         deleted = await handle_autodelete_message(message)

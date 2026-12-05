@@ -4,8 +4,6 @@ import discord
 
 from ..config import (
     CALC_RATES,
-    CALC_TYPE_LABELS,
-    get_calc_min_robux,
     get_calc_rates,
     get_ticket_ai_config,
 )
@@ -13,14 +11,13 @@ from ..helpers import (
     extract_modal_attachment,
     extract_modal_values,
     log_debug,
-    parse_robux_amount_input,
     sanitize_roblox_username,
 )
 from ..stock import format_robux_amount, load_stock_info
 from .manager import (
     build_draft_summary_embed,
     close_ticket_channel,
-    compute_deterministic_quote,
+    compute_quote_from_user_input,
     confirm_and_create_ticket_order,
     create_ticket_channel,
     escalate_ticket,
@@ -33,7 +30,6 @@ from .store import get_ticket_store
 
 MODAL_OPEN_TICKET_ID = "medusa_modal:open_ticket"
 MODAL_REVISE_TICKET_ID = "medusa_modal:revise_ticket"
-MODAL_ASK_AI_ID = "medusa_modal:ticket_ask_ai"
 MODAL_TICKET_PROOF_ID = "medusa_modal:ticket_upload_proof"
 
 
@@ -47,22 +43,18 @@ async def open_ticket_order_modal(
     bot,
     interaction: discord.Interaction,
     custom_id: str = MODAL_OPEN_TICKET_ID,
-    title: str = "Order Robux — MedusaBlox",
+    title: str = "Self-Order Robux — MedusaBlox",
     defaults: Optional[dict] = None,
 ) -> None:
     """
-    Opens a Discord Modal v2 dialog form with:
-    - Username Roblox * (TextInput)
-    - Amount * (TextInput, e.g. 1000rbx)
-    - Method * (StringSelect dropdown with live rates from Control Plane)
-    Falls back cleanly to classic ActionRow modal if Discord rejects Modal v2.
+    Opens Discord Modal v2 dialog form supporting BOTH Robux & IDR input
+    for Via Commun / Group Payout, Via Send, and Gamepass.
     """
     defaults = defaults or {}
     rates = get_calc_rates()
     g_rate = _format_rate_k(int(rates.get("group", CALC_RATES["group"])))
     s_rate = _format_rate_k(int(rates.get("send", CALC_RATES["send"])))
     gp_rate = _format_rate_k(int(rates.get("gamepass", CALC_RATES["gamepass"])))
-    gig_rate = _format_rate_k(int(rates.get("gig", CALC_RATES["gig"])))
 
     default_username = str(defaults.get("roblox_username") or "").strip()
     default_amount = str(defaults.get("robux_amount") or "").strip()
@@ -90,13 +82,6 @@ async def open_ticket_order_modal(
             "emoji": {"name": "🎮"},
             **({"default": True} if default_method == "gamepass" else {}),
         },
-        {
-            "label": "GIG (Gift In Game)",
-            "value": "gig",
-            "description": f"Rate {gig_rate} / 1K Robux A/T",
-            "emoji": {"name": "🎁"},
-            **({"default": True} if default_method == "gig" else {}),
-        },
     ]
 
     username_comp: dict = {
@@ -115,10 +100,10 @@ async def open_ticket_order_modal(
         "type": 4,
         "custom_id": "amount",
         "style": 1,
-        "placeholder": "1000rbx",
+        "placeholder": "1000rbx atau 50rb / 50000",
         "required": True,
         "min_length": 1,
-        "max_length": 24,
+        "max_length": 32,
     }
     if default_amount:
         amount_comp["value"] = default_amount
@@ -143,8 +128,36 @@ async def open_ticket_order_modal(
                 },
                 {
                     "type": 18,  # Label
-                    "label": "Amount",
+                    "label": "Nominal (Robux atau IDR)",
+                    "description": "Bisa isi Robux (misal 1000rbx) atau Rupiah (misal 50rb / 50000)",
                     "component": amount_comp,
+                },
+                {
+                    "type": 18,  # Label
+                    "label": "Satuan Nominal",
+                    "component": {
+                        "type": 3,  # StringSelect
+                        "custom_id": "currency",
+                        "placeholder": "Pilih Robux atau IDR...",
+                        "min_values": 1,
+                        "max_values": 1,
+                        "required": True,
+                        "options": [
+                            {
+                                "label": "Robux (Hitung ke Rupiah)",
+                                "value": "robux",
+                                "description": "Nominal di atas adalah jumlah Robux",
+                                "emoji": {"name": "💎"},
+                                "default": True,
+                            },
+                            {
+                                "label": "IDR / Rupiah (Konversi ke Robux)",
+                                "value": "idr",
+                                "description": "Nominal di atas adalah budget Rupiah kamu",
+                                "emoji": {"name": "💵"},
+                            },
+                        ],
+                    },
                 },
                 {
                     "type": 18,  # Label
@@ -152,7 +165,7 @@ async def open_ticket_order_modal(
                     "component": {
                         "type": 3,  # StringSelect
                         "custom_id": "method",
-                        "placeholder": "Method (Group, Gamepass, Send)",
+                        "placeholder": "Pilih Method (Via Commun, Via Send, Gamepass)",
                         "min_values": 1,
                         "max_values": 1,
                         "required": True,
@@ -193,9 +206,9 @@ async def open_ticket_order_modal(
                             {
                                 "type": 4,
                                 "custom_id": "amount",
-                                "label": "Amount (contoh: 1000rbx)",
+                                "label": "Nominal (contoh: 1000rbx atau 50rb)",
                                 "style": 1,
-                                "placeholder": "1000rbx",
+                                "placeholder": "1000rbx atau 50rb",
                                 "required": True,
                                 **({"value": default_amount} if default_amount else {}),
                             }
@@ -207,9 +220,9 @@ async def open_ticket_order_modal(
                             {
                                 "type": 4,
                                 "custom_id": "method",
-                                "label": "Method (Group / Gamepass / Send / GIG)",
+                                "label": "Method (Via Commun / Via Send / Gamepass)",
                                 "style": 1,
-                                "placeholder": "Group / Gamepass / Send",
+                                "placeholder": "Group / Send / Gamepass",
                                 "required": True,
                                 **({"value": default_method or "group"}),
                             }
@@ -219,40 +232,6 @@ async def open_ticket_order_modal(
             },
         }
         await bot.http.request(route, json=fallback_payload)
-
-
-async def open_ask_ai_modal(bot, interaction: discord.Interaction) -> None:
-    route = discord.http.Route(
-        "POST",
-        "/interactions/{interaction_id}/{interaction_token}/callback",
-        interaction_id=interaction.id,
-        interaction_token=interaction.token,
-    )
-    payload = {
-        "type": 9,
-        "data": {
-            "custom_id": MODAL_ASK_AI_ID,
-            "title": "Tanya / Chat AI CS MedusaBlox",
-            "components": [
-                {
-                    "type": 1,
-                    "components": [
-                        {
-                            "type": 4,
-                            "custom_id": "message",
-                            "label": "Pesan / Pertanyaan / Revisi Order",
-                            "style": 2,  # Paragraph
-                            "placeholder": "Contoh: 'oke benar buatkan ordernya' atau 'ubah ke 1500 robux' atau 'stok gamepass aman?'",
-                            "required": True,
-                            "min_length": 1,
-                            "max_length": 600,
-                        }
-                    ],
-                }
-            ],
-        },
-    }
-    await bot.http.request(route, json=payload)
 
 
 async def open_ticket_proof_modal(bot, interaction: discord.Interaction) -> bool:
@@ -291,30 +270,79 @@ async def open_ticket_proof_modal(bot, interaction: discord.Interaction) -> bool
         return False
 
 
+async def _handle_confirm_order_action(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+        return
+    store = get_ticket_store()
+    ticket = await store.get_ticket(interaction.channel.id)
+    if not ticket:
+        await interaction.response.send_message("❌ Ticket tidak ditemukan.", ephemeral=True)
+        return
+
+    is_owner = str(interaction.user.id) == str(ticket.get("user_id"))
+    if not (is_owner or is_staff_member(interaction.user, interaction.guild)):
+        await interaction.response.send_message(
+            "❌ Hanya pembuat ticket atau admin/support yang bisa konfirmasi order.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    res = await confirm_and_create_ticket_order(interaction.client, interaction.channel, interaction.guild)
+    if not res.get("ok"):
+        await interaction.followup.send(f"❌ {res.get('message', 'Gagal membuat order.')}", ephemeral=True)
+        return
+
+    msg = f"✅ {res['message']}"
+    if res.get("order_warning"):
+        msg += f"\n⚠️ {res['order_warning']}"
+    await interaction.followup.send(msg, ephemeral=True)
+
+
+async def _handle_revise_order_button(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+        return
+    store = get_ticket_store()
+    ticket = await store.get_ticket(interaction.channel.id)
+    if not ticket:
+        await interaction.response.send_message("❌ Ticket tidak ditemukan.", ephemeral=True)
+        return
+    draft = await store.get_draft(interaction.channel.id) or {}
+    if int(draft.get("is_locked") or 0) == 1:
+        await interaction.response.send_message(
+            "⚠️ Order udah dikunci karena bukti bayar udah masuk. Klik **Panggil Admin** kalau butuh bantuan ya kak.",
+            ephemeral=True,
+        )
+        return
+
+    await open_ticket_order_modal(
+        bot=interaction.client,
+        interaction=interaction,
+        custom_id=MODAL_REVISE_TICKET_ID,
+        title="Ubah Detail Order",
+        defaults=draft,
+    )
+
+
+async def _handle_call_admin_action(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return
+    await interaction.response.defer(ephemeral=True)
+    await escalate_ticket(
+        bot=interaction.client,
+        channel=interaction.channel,
+        reason=f"Diminta oleh {interaction.user}",
+        notify_customer=True,
+    )
+    await interaction.followup.send("✅ Admin/Support udah dipanggil ya kak!", ephemeral=True)
+
+
 async def handle_ticket_modal_submit(
     bot,
     interaction: discord.Interaction,
     custom_id: str,
     data: dict,
 ) -> bool:
-    """
-    Processes all Ticket & AI modals (100% works WITHOUT Message Content Intent).
-    Returns True if handled.
-    """
-    if custom_id == MODAL_ASK_AI_ID:
-        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
-            await interaction.response.send_message("❌ Gunakan tombol ini di dalam channel ticket.", ephemeral=True)
-            return True
-        values = extract_modal_values(data)
-        user_text = (values.get("message") or "").strip()
-        await interaction.response.defer(ephemeral=True)
-        from ..ai.agent import handle_direct_modal_ai_chat
-
-        ok, feedback = await handle_direct_modal_ai_chat(bot, interaction.channel, interaction.user, user_text)
-        prefix = "✅ " if ok else "❌ "
-        await interaction.followup.send(f"{prefix}{feedback}", ephemeral=True)
-        return True
-
     if custom_id == MODAL_TICKET_PROOF_ID:
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             await interaction.response.send_message("❌ Gunakan tombol ini di dalam channel ticket.", ephemeral=True)
@@ -344,7 +372,7 @@ async def handle_ticket_modal_submit(
 
         await interaction.response.defer(ephemeral=True)
         await handle_proof_upload_from_url(bot, interaction.channel, interaction.user, ticket, image_url)
-        await interaction.followup.send("✅ Bukti pembayaran berhasil dikirim ke admin!", ephemeral=True)
+        await interaction.followup.send("✅ Bukti pembayaran udah masuk ke antrean admin!", ephemeral=True)
         return True
 
     if custom_id not in (MODAL_OPEN_TICKET_ID, MODAL_REVISE_TICKET_ID):
@@ -353,31 +381,32 @@ async def handle_ticket_modal_submit(
     values = extract_modal_values(data)
     raw_username = (values.get("roblox_username") or "").strip()
     raw_amount = (values.get("amount") or "").strip()
+    raw_currency = (values.get("currency") or "robux").strip()
     raw_method = (values.get("method") or "").strip()
 
     clean_username = sanitize_roblox_username(raw_username)
-    parsed_robux = parse_robux_amount_input(raw_amount)
     norm_method = normalize_order_method(raw_method)
-    min_robux = get_calc_min_robux()
 
     if not clean_username:
         await interaction.response.send_message(
-            "❌ Username Roblox tidak valid. Contoh: `Sebas57chan`.",
-            ephemeral=True,
-        )
-        return True
-    if not parsed_robux or parsed_robux < min_robux:
-        await interaction.response.send_message(
-            f"❌ Jumlah Robux tidak valid atau di bawah minimum (**{format_robux_amount(min_robux)} Robux**). Contoh: `1000rbx` atau `500`.",
+            "❌ Username Roblox nggak valid nih kak. Contoh: `Sebas57chan`.",
             ephemeral=True,
         )
         return True
     if not norm_method:
         await interaction.response.send_message(
-            "❌ Metode tidak dikenali. Pilih salah satu: **Group**, **Gamepass**, **Send**, atau **GIG**.",
+            "❌ Pilih salah satu metode ya: **Via Commun / Group Payout**, **Via Send**, atau **Gamepass**.",
             ephemeral=True,
         )
         return True
+
+    quote = compute_quote_from_user_input(norm_method, raw_amount, raw_currency)
+    if not quote.get("ok"):
+        await interaction.response.send_message(f"❌ {quote.get('message')}", ephemeral=True)
+        return True
+
+    parsed_robux = int(quote["robux_amount"])
+    conversion_note = quote.get("conversion_note")
 
     if custom_id == MODAL_OPEN_TICKET_ID:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -387,7 +416,7 @@ async def handle_ticket_modal_submit(
         cfg = get_ticket_ai_config(interaction.guild.id)
         if not cfg.get("enabled"):
             await interaction.response.send_message(
-                "⚠️ Sistem ticket pada server ini sedang dinonaktifkan oleh admin.",
+                "⚠️ Sistem self-order ticket sedang dinonaktifkan sementara oleh admin.",
                 ephemeral=True,
             )
             return True
@@ -400,6 +429,7 @@ async def handle_ticket_modal_submit(
             initial_method=norm_method,
             initial_robux=parsed_robux,
             initial_username=clean_username,
+            conversion_note=conversion_note,
         )
         if not channel:
             await interaction.followup.send(f"❌ {msg}", ephemeral=True)
@@ -407,7 +437,7 @@ async def handle_ticket_modal_submit(
         await interaction.followup.send(f"✅ {msg}", ephemeral=True)
         return True
 
-    # MODAL_REVISE_TICKET_ID — deterministic revision inside an existing ticket (0 AI tokens)
+    # MODAL_REVISE_TICKET_ID — deterministic revision + inline Confirm & Call Admin buttons (no scroll-up!)
     if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
         await interaction.response.send_message("❌ Gunakan di dalam channel ticket.", ephemeral=True)
         return True
@@ -421,14 +451,9 @@ async def handle_ticket_modal_submit(
     draft = await store.get_draft(interaction.channel.id) or {}
     if int(draft.get("is_locked") or 0) == 1:
         await interaction.response.send_message(
-            "⚠️ Order sudah dikunci karena bukti pembayaran sudah masuk. Hubungi admin untuk penyesuaian.",
+            "⚠️ Order udah dikunci karena bukti bayar udah masuk. Klik Panggil Admin untuk penyesuaian ya kak.",
             ephemeral=True,
         )
-        return True
-
-    quote = compute_deterministic_quote(norm_method, parsed_robux)
-    if not quote.get("ok"):
-        await interaction.response.send_message(f"❌ {quote.get('message')}", ephemeral=True)
         return True
 
     await interaction.response.defer(ephemeral=True)
@@ -452,19 +477,24 @@ async def handle_ticket_modal_submit(
     )
     updated_ticket = await store.update_ticket(interaction.channel.id, status="QUOTED") or ticket
 
-    note = (
-        (f"⚠️ {quote['stock_warning']}\n\n" if quote.get("stock_warning") else "")
-        + "Detail pesanan berhasil diperbarui. Klik **✅ Konfirmasi & Buat Order** (atau balas `benar`) untuk menerbitkan order & QRIS baru."
+    note_parts = []
+    if conversion_note:
+        note_parts.append(f"💱 {conversion_note}")
+    if quote.get("stock_warning"):
+        note_parts.append(f"⚠️ {quote['stock_warning']}")
+    note_parts.append(
+        "Pesanan udah di-update! Langsung klik **✅ Konfirmasi & Buat Order** di bawah ini ya kak (nggak perlu scroll ke atas)."
     )
+
     embed = build_draft_summary_embed(
         updated_ticket,
         updated_draft,
         title=f"✏️ Revisi Pesanan — Rev #{new_rev}",
         color=0x3B82F6,
-        extra_note=note,
+        extra_note="\n".join(note_parts),
     )
-    await interaction.channel.send(embed=embed)
-    await interaction.followup.send("✅ Draft pesanan berhasil direvisi.", ephemeral=True)
+    await interaction.channel.send(embed=embed, view=TicketRevisionActionView())
+    await interaction.followup.send("✅ Detail order udah diperbarui — langsung klik tombol Konfirmasi di bawah!", ephemeral=True)
     return True
 
 
@@ -483,7 +513,7 @@ class TicketPanelView(discord.ui.View):
             bot=interaction.client,
             interaction=interaction,
             custom_id=MODAL_OPEN_TICKET_ID,
-            title="Order Robux — MedusaBlox",
+            title="Self-Order Robux — MedusaBlox",
         )
 
     @discord.ui.button(
@@ -497,9 +527,9 @@ class TicketPanelView(discord.ui.View):
         embed = discord.Embed(
             title="📦 Stok Robux MedusaBlox",
             description=(
-                f"• **Gamepass:** `{format_robux_amount(int(stock.get('gamepass', 0)))} Robux`\n"
-                f"• **Instant Group (Payout):** `{format_robux_amount(int(stock.get('group_payout', 0)))} Robux`\n"
-                f"• **Via Username / Send:** `{format_robux_amount(int(stock.get('via_username', 0)))} Robux`"
+                f"• **Via Commun / Group Payout:** `{format_robux_amount(int(stock.get('group_payout', 0)))} Robux`\n"
+                f"• **Via Send / Username:** `{format_robux_amount(int(stock.get('via_username', 0)))} Robux`\n"
+                f"• **Gamepass:** `{format_robux_amount(int(stock.get('gamepass', 0)))} Robux`"
             ),
             color=0x2ECC71,
         )
@@ -518,29 +548,7 @@ class TicketControlView(discord.ui.View):
         row=0,
     )
     async def confirm_order_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
-            return
-        store = get_ticket_store()
-        ticket = await store.get_ticket(interaction.channel.id)
-        if not ticket:
-            await interaction.response.send_message("❌ Ticket tidak ditemukan.", ephemeral=True)
-            return
-
-        is_owner = str(interaction.user.id) == str(ticket.get("user_id"))
-        if not (is_owner or is_staff_member(interaction.user, interaction.guild)):
-            await interaction.response.send_message("❌ Hanya pembuat ticket atau admin yang bisa konfirmasi order.", ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        res = await confirm_and_create_ticket_order(interaction.client, interaction.channel, interaction.guild)
-        if not res.get("ok"):
-            await interaction.followup.send(f"❌ {res.get('message', 'Gagal membuat order.')}", ephemeral=True)
-            return
-
-        msg = f"✅ {res['message']}"
-        if res.get("order_warning"):
-            msg += f"\n⚠️ {res['order_warning']}"
-        await interaction.followup.send(msg, ephemeral=True)
+        await _handle_confirm_order_action(interaction)
 
     @discord.ui.button(
         label="Ubah Order",
@@ -550,38 +558,7 @@ class TicketControlView(discord.ui.View):
         row=0,
     )
     async def revise_order_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
-            return
-        store = get_ticket_store()
-        ticket = await store.get_ticket(interaction.channel.id)
-        if not ticket:
-            await interaction.response.send_message("❌ Ticket tidak ditemukan.", ephemeral=True)
-            return
-        draft = await store.get_draft(interaction.channel.id) or {}
-        if int(draft.get("is_locked") or 0) == 1:
-            await interaction.response.send_message(
-                "⚠️ Order sudah dikunci pasca bukti pembayaran. Klik Panggil Admin untuk bantuan.",
-                ephemeral=True,
-            )
-            return
-
-        await open_ticket_order_modal(
-            bot=interaction.client,
-            interaction=interaction,
-            custom_id=MODAL_REVISE_TICKET_ID,
-            title="Ubah Detail Order",
-            defaults=draft,
-        )
-
-    @discord.ui.button(
-        label="Tanya / Chat AI",
-        emoji="💬",
-        style=discord.ButtonStyle.primary,
-        custom_id="medusa:ticket:ask_ai",
-        row=0,
-    )
-    async def ask_ai_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        await open_ask_ai_modal(interaction.client, interaction)
+        await _handle_revise_order_button(interaction)
 
     @discord.ui.button(
         label="Upload Bukti",
@@ -595,7 +572,7 @@ class TicketControlView(discord.ui.View):
         if not opened:
             bot_mention = interaction.client.user.mention if interaction.client.user else "@MedusaBot"
             await interaction.response.send_message(
-                f"📸 Silakan **Reply** pesan QRIS / tag {bot_mention} sambil melampirkan screenshot bukti bayar ya kak.",
+                f"📸 Langsung **Reply** pesan QRIS / tag {bot_mention} sambil kirim screenshot bukti TF ya kak.",
                 ephemeral=True,
             )
 
@@ -607,51 +584,7 @@ class TicketControlView(discord.ui.View):
         row=1,
     )
     async def call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.TextChannel):
-            return
-        await interaction.response.defer(ephemeral=True)
-        await escalate_ticket(
-            bot=interaction.client,
-            channel=interaction.channel,
-            reason=f"Diminta langsung oleh {interaction.user}",
-            notify_customer=True,
-        )
-        await interaction.followup.send("✅ Admin sudah dipanggil dan AI dijeda di ticket ini.", ephemeral=True)
-
-    @discord.ui.button(
-        label="Resume AI",
-        emoji="🤖",
-        style=discord.ButtonStyle.secondary,
-        custom_id="medusa:ticket:resume_ai",
-        row=1,
-    )
-    async def resume_ai_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
-            return
-        if not is_staff_member(interaction.user, interaction.guild):
-            await interaction.response.send_message("❌ Hanya admin/staff yang bisa mengaktifkan AI kembali.", ephemeral=True)
-            return
-
-        store = get_ticket_store()
-        ticket = await store.get_ticket(interaction.channel.id)
-        if not ticket:
-            await interaction.response.send_message("❌ Ticket tidak ditemukan di database lokal.", ephemeral=True)
-            return
-        draft = await store.get_draft(interaction.channel.id)
-        if draft and draft.get("is_locked"):
-            await interaction.response.send_message(
-                "⚠️ Draft order sudah dikunci pasca bukti pembayaran — AI tidak diaktifkan kembali demi keamanan.",
-                ephemeral=True,
-            )
-            return
-
-        await store.update_ticket(
-            interaction.channel.id,
-            ai_paused=0,
-            paused_by=None,
-            status="COLLECTING" if ticket.get("status") == "ESCALATED_ADMIN" else ticket.get("status"),
-        )
-        await interaction.response.send_message("🤖 AI CS diaktifkan kembali untuk membantu ticket ini.", ephemeral=False)
+        await _handle_call_admin_action(interaction)
 
     @discord.ui.button(
         label="Tutup Ticket",
@@ -683,6 +616,43 @@ class TicketControlView(discord.ui.View):
         )
 
 
+class TicketRevisionActionView(discord.ui.View):
+    """
+    Inline action buttons directly on every 'Ubah Order' revision card
+    so customers never have to scroll back to the top to confirm or call admin.
+    """
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Konfirmasi & Buat Order",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="medusa:ticket:rev_confirm_order",
+    )
+    async def rev_confirm_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_confirm_order_action(interaction)
+
+    @discord.ui.button(
+        label="Ubah Order Lagi",
+        emoji="✏️",
+        style=discord.ButtonStyle.primary,
+        custom_id="medusa:ticket:rev_edit_order",
+    )
+    async def rev_edit_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_revise_order_button(interaction)
+
+    @discord.ui.button(
+        label="Panggil Admin",
+        emoji="🙋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:rev_call_admin",
+    )
+    async def rev_call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_call_admin_action(interaction)
+
+
 class TicketQrisActionView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -698,7 +668,7 @@ class TicketQrisActionView(discord.ui.View):
         if not opened:
             bot_mention = interaction.client.user.mention if interaction.client.user else "@MedusaBot"
             await interaction.response.send_message(
-                f"📸 Silakan **Reply** pesan QRIS ini / tag {bot_mention} sambil melampirkan screenshot bukti bayar ya kak.",
+                f"📸 Langsung **Reply** pesan QRIS ini / tag {bot_mention} sambil kirim screenshot bukti TF ya kak.",
                 ephemeral=True,
             )
 
@@ -709,20 +679,13 @@ class TicketQrisActionView(discord.ui.View):
         custom_id="medusa:ticket:qris_revise_order",
     )
     async def qris_revise_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
-            return
-        store = get_ticket_store()
-        draft = await store.get_draft(interaction.channel.id) or {}
-        if int(draft.get("is_locked") or 0) == 1:
-            await interaction.response.send_message(
-                "⚠️ Order sudah dikunci pasca bukti pembayaran.",
-                ephemeral=True,
-            )
-            return
-        await open_ticket_order_modal(
-            bot=interaction.client,
-            interaction=interaction,
-            custom_id=MODAL_REVISE_TICKET_ID,
-            title="Ubah Nominal / Detail Order",
-            defaults=draft,
-        )
+        await _handle_revise_order_button(interaction)
+
+    @discord.ui.button(
+        label="Panggil Admin",
+        emoji="🙋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:qris_call_admin",
+    )
+    async def qris_call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_call_admin_action(interaction)
