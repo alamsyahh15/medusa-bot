@@ -10,6 +10,7 @@ from .config import (
     set_bot_meta_value,
     should_sync_slash_commands,
 )
+from .ai import attach_ticket_ai_runtime
 from .lifecycle import register_lifecycle
 from .rating import RatingRequestView
 from .remote_sync import (
@@ -20,6 +21,8 @@ from .remote_sync import (
 )
 from .stock import StockNotifView
 from .slash_commands import register_slash_commands
+from .tickets.store import get_ticket_store
+from .tickets.views import TicketControlView, TicketPanelView
 
 
 intents = discord.Intents.default()
@@ -35,12 +38,16 @@ class QRISBot(commands.Bot):
     async def setup_hook(self):
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         self.http_session = aiohttp.ClientSession(timeout=timeout)
+        await get_ticket_store().init_db()
+        attach_ticket_ai_runtime(self)
         attach_remote_sync(self)
         if is_remote_sync_enabled():
             await bootstrap_local_config_to_remote(self.http_session)
             await pull_remote_config(self.http_session, force=True)
         self.add_view(RatingRequestView())
         self.add_view(StockNotifView())
+        self.add_view(TicketPanelView())
+        self.add_view(TicketControlView())
         should_sync, remaining_seconds = should_sync_slash_commands()
         if not should_sync:
             print(f"⏭️ Slash command sync dilewati untuk hindari rate limit. Coba lagi dalam {remaining_seconds} detik.")

@@ -190,6 +190,13 @@ async def send_heartbeat(bot: discord.Client) -> bool:
                 "category": ch.category.name if ch.category else None,
             })
 
+        categories = []
+        for cat in sorted(guild.categories, key=lambda c: c.position):
+            categories.append({
+                "id": str(cat.id),
+                "name": cat.name,
+            })
+
         roles = []
         for role in sorted(guild.roles, key=lambda r: r.position, reverse=True):
             if role.is_default() or role.managed:
@@ -206,6 +213,7 @@ async def send_heartbeat(bot: discord.Client) -> bool:
             "guild_icon_url": str(guild.icon.url) if guild.icon else None,
             "member_count": int(guild.member_count or 0),
             "channels": channels,
+            "categories": categories,
             "roles": roles,
         })
 
@@ -276,3 +284,24 @@ def attach_remote_sync(bot: discord.Client):
             pass
 
     register_sync_callback(_schedule_push)
+
+
+async def push_ticket_summary(session: Optional[aiohttp.ClientSession], payload: dict) -> bool:
+    """
+    Fire-and-forget 1x audit push when a ticket is closed or escalated to admin.
+    Zero real-time write load on Laravel/PostgreSQL during active customer chat.
+    """
+    if not is_remote_sync_enabled() or session is None or session.closed:
+        return False
+
+    url = f"{MEDUSABLOX_CONFIG_API_URL}/ticket-summary"
+    try:
+        async with session.post(
+            url,
+            headers=_auth_headers({"Content-Type": "application/json"}),
+            json=payload,
+        ) as resp:
+            return resp.status == 200
+    except Exception as e:
+        print(f"⚠️ Ticket summary push skipped: {e}")
+        return False

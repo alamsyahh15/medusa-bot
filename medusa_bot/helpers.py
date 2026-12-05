@@ -607,14 +607,24 @@ def get_embed_field_value(embed: discord.Embed, field_name: str) -> Optional[str
 
 
 def parse_robux_amount_input(raw_value: str) -> Optional[int]:
-    cleaned = raw_value.lower().replace(".", "").replace(",", "").replace(" ", "")
+    cleaned = str(raw_value or "").lower().strip()
+    cleaned = re.sub(r"\s+", "", cleaned)
+    for suffix in ("robux", "rbux", "rbx", "r$"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned.endswith("r") and len(cleaned) > 1 and (cleaned[:-1].replace(".", "").replace(",", "").isdigit() or cleaned[:-1].endswith("k")):
+        cleaned = cleaned[:-1]
     if cleaned.endswith("k"):
-        number_part = cleaned[:-1]
-        if not number_part.isdigit():
+        number_part = cleaned[:-1].replace(",", ".")
+        try:
+            val = float(number_part)
+            return int(round(val * 1000)) if val > 0 else None
+        except ValueError:
             return None
-        return int(number_part) * 1000
-    if cleaned.isdigit():
-        return int(cleaned)
+    digits_only = cleaned.replace(".", "").replace(",", "")
+    if digits_only.isdigit():
+        return int(digits_only)
     return None
 
 
@@ -814,7 +824,12 @@ async def get_group_membership(session: aiohttp.ClientSession, group_id: str, us
     return memberships[0]
 
 
-async def place_external_order(session: aiohttp.ClientSession, username: str, amount: int) -> Optional[dict]:
+async def place_external_order(
+    session: aiohttp.ClientSession,
+    username: str,
+    amount: int,
+    method: Optional[str] = None,
+) -> Optional[dict]:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -823,6 +838,8 @@ async def place_external_order(session: aiohttp.ClientSession, username: str, am
         "username": username,
         "amount": amount,
     }
+    if method:
+        payload["method"] = method
     log_debug("place_external_order.request", username=username, amount=amount, url=ROBLOX_EXTERNAL_ORDER_API)
     async with session.post(ROBLOX_EXTERNAL_ORDER_API, headers=headers, json=payload) as resp:
         log_debug("place_external_order.response", username=username, amount=amount, status=resp.status)

@@ -27,6 +27,7 @@ from .config import (
     get_order_role_ids,
     get_rating_log_config,
     get_sticky_config,
+    get_ticket_ai_config,
     has_qris_config,
     load_merchant_config,
     save_dm_order_session,
@@ -37,6 +38,7 @@ from .config import (
     set_order_role_config,
     set_rating_log_config,
     set_sticky_config,
+    set_ticket_ai_config,
 )
 from .helpers import (
     DM_ORDER_QRIS_SELECT_ID,
@@ -108,6 +110,8 @@ from .helpers import (
     validate_qris,
 )
 from .rating import ManualRatingSetupView, RatingAdminProductView, RatingRequestView
+from .tickets.store import get_ticket_store
+from .tickets.views import TicketPanelView, handle_ticket_modal_submit
 
 
 class PaymentContextModal(discord.ui.Modal, title="Upload Payment"):
@@ -2883,6 +2887,8 @@ def register_slash_commands(bot):
                         )
 
             elif interaction.type == discord.InteractionType.modal_submit:
+                if await handle_ticket_modal_submit(bot, interaction, custom_id, data):
+                    return
                 if custom_id.startswith(f"{MODAL_DM_PAYMENT_PREFIX}:"):
                     parts = custom_id.split(":", 2)
                     dm_msg_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -2983,3 +2989,116 @@ def register_slash_commands(bot):
                         await refresh_channel_stickies(bot, interaction.guild.id, interaction.channel.id, force=True)
         except Exception as e:
             log_debug("sticky.interaction_error", error=str(e))
+
+    @bot.tree.command(
+        name="ticket_panel_setup",
+        description="Pasang panel tombol Buka Ticket Order & aktifkan sistem ticket MedusaBlox",
+    )
+    @app_commands.describe(
+        channel="Channel tempat panel tombol Buka Ticket akan dikirim (default: channel ini)",
+        category="Kategori tempat channel ticket baru dibuat (opsional)",
+        log_channel="Channel log & transcript saat ticket ditutup (opsional)",
+    )
+    async def ticket_panel_setup(
+        interaction: discord.Interaction,
+        channel: Optional[discord.TextChannel] = None,
+        category: Optional[discord.CategoryChannel] = None,
+        log_channel: Optional[discord.TextChannel] = None,
+    ):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not interaction.guild:
+            await interaction.response.send_message("❌ Command ini hanya untuk di dalam server.", ephemeral=True)
+            return
+
+        target_channel = channel or interaction.channel
+        if not isinstance(target_channel, discord.TextChannel):
+            await interaction.response.send_message("❌ Target harus berupa text channel.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        updates = {
+            "enabled": True,
+            "ticket_panel_channel_id": target_channel.id,
+        }
+        if category is not None:
+            updates["ticket_category_id"] = category.id
+        if log_channel is not None:
+            updates["ticket_log_channel_id"] = log_channel.id
+
+        cfg = set_ticket_ai_config(interaction.guild.id, updates)
+
+        embed = discord.Embed(
+            title="🎫 Order Robux — MedusaBlox Ticket",
+            description=(
+                "Klik tombol **Buka Ticket Order** di bawah untuk membuat channel order privat.\n\n"
+                "• Bisa ubah nominal order kapan saja sebelum transfer\n"
+                "• Dilayani Admin & AI CS saat di luar jam operasional atau saat admin sedang sibuk\n"
+                f"• Jam Admin: `{cfg.get('work_hours_start', '09:00')}–{cfg.get('work_hours_end', '22:00')} WIB`"
+            ),
+            color=0xDE4397,
+        )
+        embed.set_footer(text="MedusaBlox • Ticket & AI CS")
+        await target_channel.send(embed=embed, view=TicketPanelView())
+        await interaction.followup.send(
+            f"✅ Panel ticket berhasil dipasang di {target_channel.mention} (Mode AI aktif: `{cfg.get('mode')}`).",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="cs_mode",
+        description="Ubah cepat mode AI CS (misal saat on-duty kerjaan utama / sibuk)",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="OFF — Manual Admin Saja", value="OFF"),
+            app_commands.Choice(name="AUTO_AFTER_HOURS — Hanya Luar Jam Kerja WIB", value="AUTO_AFTER_HOURS"),
+            app_commands.Choice(name="ON_DUTY_FALLBACK — Smart Fallback (Rekomendasi)", value="ON_DUTY_FALLBACK"),
+            app_commands.Choice(name="ALWAYS_ON — Mode Sibuk / AI Frontliner 24x7", value="ALWAYS_ON"),
+        ]
+    )
+    async def cs_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not interaction.guild:
+            await interaction.response.send_message("❌ Command ini hanya untuk di dalam server.", ephemeral=True)
+            return
+
+        updated = set_ticket_ai_config(interaction.guild.id, {"mode": mode.value})
+        await interaction.response.send_message(
+            f"✅ Mode AI CS server diubah ke **`{updated['mode']}`** dan otomatis disinkronkan ke Dashboard MedusaBlox.",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="ai_resume",
+        description="Aktifkan kembali AI CS di channel ticket ini setelah human takeover",
+    )
+    async def ai_resume(interaction: discord.Interaction):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("❌ Gunakan command ini di dalam channel ticket.", ephemeral=True)
+            return
+
+        store = get_ticket_store()
+        ticket = await store.get_ticket(interaction.channel.id)
+        if not ticket:
+            await interaction.response.send_message("❌ Channel ini bukan ticket aktif `medusa-bot`.", ephemeral=True)
+            return
+
+        draft = await store.get_draft(interaction.channel.id)
+        if draft and int(draft.get("is_locked") or 0) == 1:
+            await interaction.response.send_message(
+                "⚠️ Draft sudah dikunci pasca bukti pembayaran — AI tidak diaktifkan kembali demi keamanan.",
+                ephemeral=True,
+            )
+            return
+
+        await store.update_ticket(
+            interaction.channel.id,
+            ai_paused=0,
+            paused_by=None,
+            status="COLLECTING" if ticket.get("status") == "ESCALATED_ADMIN" else ticket.get("status"),
+        )
+        await interaction.response.send_message("🤖 AI CS diaktifkan kembali untuk channel ticket ini.")
