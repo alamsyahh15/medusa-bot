@@ -27,6 +27,7 @@ from ..helpers import (
     parse_robux_amount_input,
     place_external_order,
     sanitize_roblox_username,
+    upload_payment_proof,
 )
 from ..remote_sync import push_ticket_summary
 from ..stock import format_robux_amount, load_stock_info
@@ -722,10 +723,63 @@ async def handle_proof_upload_from_url(
     author: discord.abc.User,
     ticket: dict,
     image_url: str,
-) -> None:
+) -> tuple[bool, str]:
     store = get_ticket_store()
+    existing_draft = await store.get_draft(channel.id) or {}
+    session = getattr(bot, "http_session", None)
+
+    order_number = (existing_draft.get("order_number") or "").strip() or None
+    order_url = existing_draft.get("order_url")
+    sync_error = None
+    web_paid_synced = False
+
+    # If customer uploaded proof before clicking Konfirmasi, auto-create the web order first
+    if (
+        not order_number
+        and session is not None
+        and not session.closed
+        and existing_draft.get("roblox_username")
+        and existing_draft.get("robux_amount")
+    ):
+        try:
+            order_resp = await place_external_order(
+                session,
+                username=str(existing_draft["roblox_username"]),
+                amount=int(existing_draft["robux_amount"]),
+                method=str(existing_draft.get("method") or "group"),
+            )
+            if isinstance(order_resp, dict) and order_resp.get("success") and isinstance(order_resp.get("data"), dict):
+                order_number = str(order_resp["data"].get("order_number") or "").strip() or None
+                order_url = str(order_resp["data"].get("order_url") or "").strip() or None
+            else:
+                err = (order_resp or {}).get("message") if isinstance(order_resp, dict) else "API order tidak merespons"
+                sync_error = f"Gagal auto-create order di web: {err}"
+        except Exception as e:
+            sync_error = f"Gagal auto-create order di web: {e}"
+
+    # Upload payment proof image to MedusaBlox Laravel & update order status -> paid
+    if order_number and session is not None and not session.closed:
+        try:
+            upload_resp = await upload_payment_proof(
+                session,
+                order_number=order_number,
+                image_url=image_url,
+                status="paid",
+            )
+            if isinstance(upload_resp, dict) and upload_resp.get("success"):
+                web_paid_synced = True
+            else:
+                err = (upload_resp or {}).get("message") if isinstance(upload_resp, dict) else "Gagal upload bukti ke web"
+                sync_error = f"Bukti belum tersimpan di web ({err})"
+        except Exception as e:
+            sync_error = f"Error upload bukti ke web: {e}"
+    elif not order_number and not sync_error:
+        sync_error = "Order Number belum terbuat (pastikan klik Konfirmasi & Buat Order)."
+
     draft = await store.upsert_draft(
         channel.id,
+        order_number=order_number,
+        order_url=order_url,
         payment_proof_url=image_url,
         qris_status="LOCKED",
         is_locked=1,
@@ -734,7 +788,11 @@ async def handle_proof_upload_from_url(
         channel.id,
         status="PROOF_UPLOADED",
         ai_paused=1,
-        escalated_reason="Bukti pembayaran diterima (menunggu verifikasi admin)",
+        escalated_reason=(
+            f"Bukti bayar tersimpan & order {order_number} -> PAID"
+            if web_paid_synced
+            else f"Bukti bayar diterima ({sync_error or 'perlu cek manual'})"
+        ),
     )
     await store.append_message(
         channel.id,
@@ -744,23 +802,40 @@ async def handle_proof_upload_from_url(
     )
 
     role_mentions = " ".join(r.mention for r in get_ticket_support_roles(channel.guild))
+    if web_paid_synced:
+        embed_title = f"✅ Bukti TF Tersimpan — Order `{order_number}` PAID"
+        embed_color = 0x2ECC71
+        note_text = (
+            f"Bukti pembayaran udah tersimpan di sistem MedusaBlox & status order **`{order_number}`** "
+            "otomatis berubah jadi **`PAID`**! 🎉\n"
+            "Order kamu udah dikunci — tim admin bakal langsung proses kirim Robux-nya ya kak!"
+        )
+    else:
+        embed_title = "⚠️ Bukti TF Masuk — Perlu Cek Sync Web"
+        embed_color = 0xF59E0B
+        note_text = (
+            f"Bukti pembayaran diterima di Discord, tapi gagal sync otomatis ke web: `{sync_error}`.\n"
+            "Tim admin/support bakal bantu verifikasi manual ya kak!"
+        )
+
     summary_embed = build_draft_summary_embed(
         updated_ticket or ticket,
         draft,
-        title="✅ Bukti TF Masuk — Antrean Verifikasi Admin",
-        color=0xF59E0B,
-        extra_note=(
-            "Order kamu udah **dikunci** biar nominalnya aman sesuai bukti TF ya kak. "
-            "Tim admin bakal cek mutasi dan langsung proses kirim Robux-nya!"
-        ),
+        title=embed_title,
+        color=embed_color,
+        extra_note=note_text,
     )
     summary_embed.set_image(url=image_url)
     await channel.send(
-        content=f"Mantap kak {author.mention}! Bukti pembayaran udah diterima, tinggal tunggu verifikasi admin ya. {role_mentions}".strip(),
+        content=f"Mantap kak {author.mention}! Bukti pembayaran udah diterima. {role_mentions}".strip(),
         embed=summary_embed,
     )
 
     await _sync_ticket_summary_to_web(bot, updated_ticket or ticket, draft, closed=False)
+
+    if web_paid_synced:
+        return True, f"Bukti pembayaran tersimpan & status order `{order_number}` otomatis berubah jadi **PAID**! 🎉"
+    return False, f"Bukti masuk ke ticket Discord, tapi sync ke web gagal: {sync_error}"
 
 
 async def escalate_ticket(

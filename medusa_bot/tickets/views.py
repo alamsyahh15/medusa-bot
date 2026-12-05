@@ -371,8 +371,9 @@ async def handle_ticket_modal_submit(
             return True
 
         await interaction.response.defer(ephemeral=True)
-        await handle_proof_upload_from_url(bot, interaction.channel, interaction.user, ticket, image_url)
-        await interaction.followup.send("✅ Bukti pembayaran udah masuk ke antrean admin!", ephemeral=True)
+        ok, feedback = await handle_proof_upload_from_url(bot, interaction.channel, interaction.user, ticket, image_url)
+        prefix = "✅ " if ok else "⚠️ "
+        await interaction.followup.send(f"{prefix}{feedback}", ephemeral=True)
         return True
 
     if custom_id not in (MODAL_OPEN_TICKET_ID, MODAL_REVISE_TICKET_ID):
