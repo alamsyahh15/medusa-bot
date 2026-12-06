@@ -540,9 +540,11 @@ async def _handle_close_ticket_action(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("❌ Channel ini bukan ticket aktif.", ephemeral=True)
         return
 
-    is_owner = str(interaction.user.id) == str(ticket.get("user_id"))
-    if not (is_owner or is_staff_member(interaction.user, interaction.guild)):
-        await interaction.response.send_message("❌ Kamu tidak punya izin menutup ticket ini.", ephemeral=True)
+    if not is_staff_member(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "❌ Tombol **Tutup Ticket** hanya bisa digunakan oleh role Support / Admin.",
+            ephemeral=True,
+        )
         return
 
     await interaction.response.send_message("🔒 Menutup ticket...", ephemeral=True)
