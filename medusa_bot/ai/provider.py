@@ -135,9 +135,10 @@ class LLMClient:
             if isinstance(turn, dict) and "role" in turn and "parts" in turn:
                 contents.append(turn)
 
+        max_out_tokens = max(80, min(400, int(os.getenv("AI_MAX_OUTPUT_TOKENS", "160") or 160)))
         generation_config: dict[str, Any] = {
             "temperature": 0.25,
-            "maxOutputTokens": 240,
+            "maxOutputTokens": max_out_tokens,
         }
         model_lower = model_name.lower()
         if model_lower.startswith(("gemini-3", "gemini-4")):
@@ -225,11 +226,12 @@ class LLMClient:
             if isinstance(turn, dict):
                 oa_messages.append(turn)
 
+        max_out_tokens = max(80, min(400, int(os.getenv("AI_MAX_OUTPUT_TOKENS", "160") or 160)))
         payload: dict[str, Any] = {
             "model": model_name,
             "messages": oa_messages,
             "temperature": 0.25,
-            "max_tokens": 240,
+            "max_tokens": max_out_tokens,
         }
         if tool_defs:
             payload["tools"] = _to_openai_tools(tool_defs)

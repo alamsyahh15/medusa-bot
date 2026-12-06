@@ -5,10 +5,12 @@ from typing import Optional
 import discord
 
 from ..config import get_ai_global_config, get_ticket_ai_config
-from ..helpers import get_message_image_url
+from ..helpers import extract_gamepass_id, get_message_image_url
 from ..tickets.debounce import ChannelMessageDebouncer
 from ..tickets.manager import (
+    confirm_and_create_ticket_order,
     escalate_ticket,
+    get_missing_draft_slots,
     handle_proof_upload_from_url,
     is_staff_member,
 )
@@ -19,12 +21,125 @@ from .guardrails import (
     is_within_work_hours,
     should_ai_respond_now,
 )
-from .prompts import build_conversation_messages, build_system_prompt
+from .prompts import build_conversation_messages, build_static_system_prompt, build_ticket_state_block
 from .provider import LLMClient, build_tool_result_turns
-from .tools import TOOL_DEFINITIONS, execute_tool
+from .tools import execute_tool, get_tool_definitions
 
 MAX_TOOL_ITERATIONS = 3
-RECENT_CONTEXT_LIMIT = 8
+RECENT_CONTEXT_LIMIT = 5
+
+_FAST_CONFIRM_WORDS = {
+    "ya",
+    "iya",
+    "iyaa",
+    "yap",
+    "yep",
+    "yes",
+    "ok",
+    "oke",
+    "okee",
+    "okey",
+    "okay",
+    "gas",
+    "gass",
+    "gaskeun",
+    "lanjut",
+    "benar",
+    "bener",
+    "cocok",
+    "sesuai",
+    "buat",
+    "buatkan",
+    "bikinin",
+    "konfirmasi",
+    "confirm",
+    "qris",
+    "bayar",
+    "siap",
+    "boleh",
+    "deal",
+    "setuju",
+    "acc",
+}
+_FAST_FILLER_WORDS = {"kak", "ka", "min", "admin", "bang", "bro", "sis", "ya", "deh", "dong", "aja", "yuk", "langsung"}
+
+
+def _is_pure_confirm_text(text: str) -> bool:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower()).strip()
+    if not cleaned:
+        return False
+    tokens = [t for t in cleaned.split() if t]
+    if not tokens or len(tokens) > 4:
+        return False
+    has_confirm = any(t in _FAST_CONFIRM_WORDS for t in tokens)
+    all_allowed = all((t in _FAST_CONFIRM_WORDS or t in _FAST_FILLER_WORDS) for t in tokens)
+    return has_confirm and all_allowed
+
+
+async def _try_deterministic_fast_path(
+    bot,
+    channel: discord.TextChannel,
+    guild: discord.Guild,
+    ticket: dict,
+    draft: Optional[dict],
+    combined_text: str,
+) -> Optional[str]:
+    """
+    Zero-LLM fast path for purely deterministic order actions (saves 100% LLM input+output tokens):
+    1) Short explicit confirmation when draft is complete & eligible -> immediately creates order + QRIS.
+    2) Pure Gamepass URL/ID message when awaiting Gamepass -> immediately saves gamepass_id.
+    Returns reply text if handled, otherwise None to fall through to LLM.
+    """
+    if str(ticket.get("ticket_type") or "order").lower() != "order" or not draft:
+        return None
+    if int(draft.get("is_locked") or 0) == 1 or str(draft.get("qris_status") or "") == "ACTIVE":
+        return None
+
+    text_clean = (combined_text or "").strip()
+    if not text_clean:
+        return None
+
+    missing = get_missing_draft_slots(draft)
+
+    # Fast path 1: Pure Gamepass link/ID submission when method='gamepass' and gamepass_id missing
+    if draft.get("method") == "gamepass" and not draft.get("gamepass_id"):
+        if len(text_clean.split()) <= 3 and "?" not in text_clean:
+            gp_id = extract_gamepass_id(text_clean)
+            if gp_id:
+                res = await execute_tool(
+                    name="update_order_draft",
+                    arguments={"gamepass_input": text_clean},
+                    bot=bot,
+                    channel=channel,
+                    ticket=ticket,
+                )
+                if res.get("ok"):
+                    d = res.get("draft") or {}
+                    total_fmt = d.get("total_formatted") or ""
+                    total_part = f" (Total **{total_fmt}**)" if total_fmt else ""
+                    if not (res.get("missing_slots") or []):
+                        return f"Sip kak, Gamepass ID `{gp_id}` udah kesimpan{total_part}! Langsung gas buat order & QRIS?"
+                    return f"Sip kak, Gamepass ID `{gp_id}` udah kesimpan! Tinggal lengkapi data yang kurang ya."
+
+    # Fast path 2: Pure confirmation when draft is complete and eligible
+    not_elig_group = draft.get("method") == "group" and draft.get("eligibility_status") == "NOT_ELIGIBLE"
+    if not missing and not not_elig_group and _is_pure_confirm_text(text_clean):
+        res = await confirm_and_create_ticket_order(bot, channel, guild)
+        if res.get("ok"):
+            order_no = res.get("order_number") or ""
+            order_label = f" **{order_no}**" if order_no else ""
+            after_hours_note = (
+                " Admin sedang di luar jam online, jadi pesanan langsung diproses begitu admin online ya."
+                if not is_within_work_hours(get_ticket_ai_config(guild.id))
+                else ""
+            )
+            warning_note = f" ({res['order_warning']})" if res.get("order_warning") else ""
+            return (
+                f"Sip kak, order{order_label} & QRIS udah dibuat di atas ya! "
+                f"Langsung scan dan kirim bukti transfer di sini.{after_hours_note}{warning_note}"
+            )
+
+    return None
 
 
 def _strip_bot_mention(text: str, bot_user_id: Optional[int]) -> str:
@@ -201,15 +316,29 @@ async def process_debounced_customer_message(
     model_name = str(ai_cfg.get("model_name") or "gemini-3.5-flash-lite")
 
     draft = await store.get_draft(channel_id)
+
+    # Zero-LLM Fast Path: handle pure confirmations / Gamepass links deterministically (0 tokens)
+    fast_reply = await _try_deterministic_fast_path(bot, channel, guild, ticket, draft, combined_text)
+    if fast_reply:
+        print(f"⚡ [AI CS] fast_path_0_tokens ch={channel_id}")
+        await store.update_ticket(channel_id, last_ai_msg_at=now_ts())
+        await channel.send(fast_reply[:1950])
+        await store.append_message(channel_id, role="assistant", content=fast_reply, author_name="MedusaBlox AI CS")
+        return
+
     recent_messages = await store.get_recent_messages(channel_id, limit=RECENT_CONTEXT_LIMIT)
     if not recent_messages and combined_text:
         recent_messages = [{"role": "user", "content": combined_text}]
 
-    system_prompt = build_system_prompt(guild.id, ticket, draft)
+    # Keep system_prompt & tool_defs 100% static across turns/tickets for maximum prompt cache hits
+    system_prompt = build_static_system_prompt(guild.id)
+    tool_defs = get_tool_definitions(str(ticket.get("ticket_type") or "order"))
+    state_block = build_ticket_state_block(guild.id, ticket, draft)
     conv_messages = build_conversation_messages(
         recent_messages,
         rolling_summary=ticket.get("rolling_summary"),
         current_user_text=combined_text,
+        state_block=state_block,
     )
 
     llm = LLMClient(session)
@@ -225,7 +354,7 @@ async def process_debounced_customer_message(
                 resp = await llm.generate(
                     system_prompt=system_prompt,
                     messages=conv_messages,
-                    tool_defs=TOOL_DEFINITIONS,
+                    tool_defs=tool_defs,
                     extra_turns=extra_turns,
                 )
                 total_prompt_tokens += resp.prompt_tokens
@@ -250,9 +379,8 @@ async def process_debounced_customer_message(
 
                 extra_turns.extend(build_tool_result_turns(provider, resp.raw_turn, tool_results))
 
+                # Refresh local ticket snapshot without mutating system_prompt (preserves prompt cache!)
                 ticket = await store.get_ticket(channel_id) or ticket
-                draft = await store.get_draft(channel_id)
-                system_prompt = build_system_prompt(guild.id, ticket, draft)
 
                 if resp.text:
                     final_reply_text = resp.text

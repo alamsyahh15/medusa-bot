@@ -24,109 +24,85 @@ from ..tickets.store import get_ticket_store
 TOOL_DEFINITIONS: list[dict] = [
     {
         "name": "update_order_draft",
-        "description": (
-            "Simpan atau ubah draft order Robux secara deterministik (jumlah Robux ATAU budget IDR, metode, atau username Roblox). "
-            "Wajib dipanggil setiap kali customer menyebut atau merevisi order. "
-            "Jika method='group', otomatis mengecek eligibility Via Commun; jika tidak eligible akan menyarankan switch ke 'send' (Via Username)."
-        ),
+        "description": "Ubah draft order Robux (Robux/budget IDR, metode, username, atau Gamepass) & cek eligibility Via Commun otomatis.",
         "parameters": {
             "type": "object",
             "properties": {
-                "robux_amount": {
-                    "type": "integer",
-                    "description": "Jumlah Robux yang ingin dibeli (angka bulat, misal 500 atau 1500).",
-                },
-                "budget_idr": {
-                    "type": "integer",
-                    "description": "Budget dalam Rupiah (IDR) jika customer menyebut nominal rupiah (misal 50000 untuk 50rb).",
-                },
+                "robux_amount": {"type": "integer", "description": "Jumlah Robux bulat (mis. 500)."},
+                "budget_idr": {"type": "integer", "description": "Budget Rupiah jika user sebut IDR (mis. 50000)."},
                 "method": {
                     "type": "string",
-                    "description": "Metode pembelian: 'group' (Via Commun / Group Payout), 'send' (Via Username / Send), atau 'gamepass'.",
+                    "description": "group (Via Commun), send (Via Username), atau gamepass.",
                     "enum": ["group", "send", "gamepass"],
                 },
-                "roblox_username": {
-                    "type": "string",
-                    "description": "Username akun Roblox tujuan.",
-                },
-                "gamepass_input": {
-                    "type": "string",
-                    "description": "Link atau ID Gamepass Roblox jika metode adalah 'gamepass' (contoh: 'https://www.roblox.com/game-pass/123456' atau '123456').",
-                },
+                "roblox_username": {"type": "string", "description": "Username Roblox tujuan."},
+                "gamepass_input": {"type": "string", "description": "Link atau ID Gamepass Roblox."},
             },
             "required": [],
         },
     },
     {
         "name": "confirm_and_create_order",
-        "description": (
-            "Konfirmasi draft order yang sudah benar, buat order resmi MedusaBlox (EXT-XXXXXXXX), "
-            "dan langsung terbitkan gambar QRIS dinamis ke channel ticket."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
+        "description": "Konfirmasi draft lengkap, buat order resmi, dan kirim QRIS dinamis ke channel.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "check_stock",
-        "description": "Mengecek stok Robux live (Via Commun, Via Send, Gamepass) dan rate resmi per 1.000 Robux.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
+        "description": "Cek stok Robux live & rate resmi per 1.000 Robux.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "check_roblox_eligibility",
-        "description": "Mengecek apakah username Roblox valid dan eligible untuk Via Commun / Group Payout.",
+        "description": "Cek validitas username Roblox & eligibility Via Commun.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "username": {
-                    "type": "string",
-                    "description": "Username Roblox yang akan dicek.",
-                },
-            },
+            "properties": {"username": {"type": "string", "description": "Username Roblox."}},
             "required": ["username"],
         },
     },
     {
         "name": "check_limited_items",
-        "description": (
-            "Mengecek daftar Limited Item Roblox yang sedang IN STOCK di MedusaBlox beserta harga jualnya (jika tersedia). "
-            "Wajib dipanggil setiap kali customer bertanya tentang stok atau ketersediaan Limited Item."
-        ),
+        "description": "Cek daftar Limited Item in-stock MedusaBlox & harga jualnya.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Kata kunci nama item atau asset ID untuk filter pencarian (kosongkan untuk melihat semua item in-stock).",
-                },
-            },
+            "properties": {"query": {"type": "string", "description": "Filter nama item/asset ID (opsional)."}},
             "required": [],
         },
     },
     {
         "name": "escalate_to_human",
-        "description": (
-            "Meneruskan ticket ke Admin/Support manusia dan menjeda AI. Gunakan untuk pembelian/nego Limited Item, "
-            "diskon, komplain, refund, kendala transfer, atau permintaan di luar prosedur standar."
-        ),
+        "description": "Teruskan ke Admin & jeda AI (beli/nego Limited, diskon, komplain, refund, kendala transfer).",
         "parameters": {
             "type": "object",
-            "properties": {
-                "reason": {
-                    "type": "string",
-                    "description": "Alasan singkat eskalasi ke admin.",
-                },
-            },
+            "properties": {"reason": {"type": "string", "description": "Alasan singkat eskalasi."}},
             "required": ["reason"],
         },
     },
 ]
+
+_ORDER_TOOL_NAMES = {
+    "update_order_draft",
+    "confirm_and_create_order",
+    "check_stock",
+    "check_roblox_eligibility",
+    "escalate_to_human",
+}
+_SUPPORT_TOOL_NAMES = {
+    "check_limited_items",
+    "check_stock",
+    "check_roblox_eligibility",
+    "escalate_to_human",
+}
+
+ORDER_TOOL_DEFINITIONS: list[dict] = [t for t in TOOL_DEFINITIONS if t["name"] in _ORDER_TOOL_NAMES]
+SUPPORT_TOOL_DEFINITIONS: list[dict] = [t for t in TOOL_DEFINITIONS if t["name"] in _SUPPORT_TOOL_NAMES]
+
+
+def get_tool_definitions(ticket_type: str) -> list[dict]:
+    """Returns a stable, ticket-type-scoped tool list to save schema tokens while preserving prompt cache."""
+    if str(ticket_type or "").lower() == "support":
+        return SUPPORT_TOOL_DEFINITIONS
+    return ORDER_TOOL_DEFINITIONS
 
 
 async def execute_tool(
@@ -368,14 +344,13 @@ async def execute_tool(
             ]
 
         formatted = []
-        for it in filtered[:20]:
+        for it in filtered[:12]:
             sell_price = it.get("sell_price")
             formatted.append(
                 {
-                    "item_name": it.get("item_name"),
-                    "roblox_asset_id": it.get("roblox_asset_id"),
-                    "sell_price_idr": format_rupiah(int(sell_price)) if sell_price else "Tanya Admin",
-                    "status": "in_stock",
+                    "name": it.get("item_name"),
+                    "id": it.get("roblox_asset_id"),
+                    "price_idr": format_rupiah(int(sell_price)) if sell_price else "Tanya Admin",
                 }
             )
 
