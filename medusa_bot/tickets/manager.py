@@ -37,7 +37,7 @@ from ..helpers import (
     sanitize_roblox_username,
     upload_payment_proof,
 )
-from ..remote_sync import push_ticket_summary
+from ..remote_sync import mark_web_order_done, push_ticket_summary
 from ..stock import format_robux_amount, load_stock_info
 from .store import get_ticket_store, now_ts
 
@@ -1191,6 +1191,16 @@ async def complete_ticket_order(
     auto_close_ts = completed_ts + AUTO_CLOSE_AFTER_COMPLETE_SECONDS
     completed_dt = datetime.fromtimestamp(completed_ts, tz=timezone.utc)
 
+    # Sync order status -> 'done' on MedusaBlox web DB (without duplicating payment proof attachment)
+    web_done_note = ""
+    if web_order_number and web_order_number != "-":
+        ok_done, msg_done = await mark_web_order_done(getattr(bot, "http_session", None), web_order_number)
+        if ok_done:
+            web_done_note = f" {msg_done}"
+        else:
+            web_done_note = f" ⚠️ {msg_done}"
+            print(f"⚠️ [Ticket Complete] {msg_done} ch={channel.id}")
+
     # 1. Invoice Success Embed
     invoice_embed = discord.Embed(
         title="🧾 Invoice Pesanan Selesai — MedusaBlox",
@@ -1300,7 +1310,7 @@ async def complete_ticket_order(
     )
 
     await _sync_ticket_summary_to_web(bot, updated_ticket or ticket, draft, closed=False)
-    return True, f"Pesanan selesai! Invoice & form rating {dm_status_note} Ticket auto-close dalam 6 jam."
+    return True, f"Pesanan selesai!{web_done_note} Invoice & form rating {dm_status_note} Ticket auto-close dalam 6 jam."
 
 
 async def run_ticket_auto_close_sweep(bot) -> None:

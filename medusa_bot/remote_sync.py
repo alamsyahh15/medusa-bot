@@ -344,3 +344,36 @@ async def fetch_in_stock_limited_items(
     except Exception as e:
         print(f"⚠️ Fetch limited-items skipped: {e}")
         return False, list(_LIMITED_ITEMS_CACHE)
+
+
+async def mark_web_order_done(
+    session: Optional[aiohttp.ClientSession],
+    order_number: str,
+) -> tuple[bool, str]:
+    """
+    Marks an order as 'done' on MedusaBlox Laravel when Admin clicks 'Selesai Pesanan'
+    in a Discord ticket, without duplicating payment proof attachments.
+    """
+    clean_num = (order_number or "").strip()
+    if not clean_num or clean_num == "-":
+        return False, "Order number kosong."
+    if not is_remote_sync_enabled() or session is None or session.closed:
+        return False, "Remote sync MedusaBlox belum aktif."
+
+    url = f"{MEDUSABLOX_CONFIG_API_URL}/complete-order"
+    try:
+        async with session.post(
+            url,
+            headers=_auth_headers({"Content-Type": "application/json"}),
+            json={"order_number": clean_num},
+        ) as resp:
+            try:
+                body = await resp.json()
+            except Exception:
+                body = {}
+            if resp.status == 200 and not body.get("error"):
+                return True, f"Order `{clean_num}` di web berhasil diupdate ke `done`."
+            msg = body.get("message") if isinstance(body, dict) else f"HTTP {resp.status}"
+            return False, f"Gagal update status web ({msg})."
+    except Exception as e:
+        return False, f"Error koneksi ke web: {e}"
