@@ -97,6 +97,20 @@ def run_bot():
     try:
         bot.run(DISCORD_TOKEN)
     except discord.PrivilegedIntentsRequired:
+        if ENABLE_MESSAGE_CONTENT_INTENT and ENABLE_MEMBERS_INTENT:
+            print(
+                "⚠️ Server Members Intent belum aktif — mencoba ulang dengan "
+                "message_content=True, members=False..."
+            )
+            mc_only_intents = discord.Intents.default()
+            mc_only_intents.message_content = True
+            mc_only_intents.members = False
+            try:
+                create_bot(custom_intents=mc_only_intents).run(DISCORD_TOKEN)
+                return
+            except discord.PrivilegedIntentsRequired:
+                pass
+
         print(
             "⚠️ Privileged Intent (Message Content / Server Members) belum diaktifkan di Discord Developer Portal! "
             "Menjalankan ulang dengan fallback intent..."

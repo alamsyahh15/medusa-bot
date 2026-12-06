@@ -100,6 +100,13 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
         return True
 
     if not content:
+        if not message.attachments and not message.embeds:
+            mc_enabled = getattr(getattr(bot, "intents", None), "message_content", False)
+            print(
+                f"⚠️ [AI CS] empty_content ch={message.channel.id} user={message.author} "
+                f"intent_message_content={mc_enabled} "
+                "(pastikan ENABLE_MESSAGE_CONTENT_INTENT=1 & ENABLE_MEMBERS_INTENT=0 di qris-bot.service)"
+            )
         return True
 
     await store.append_message(
