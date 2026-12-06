@@ -110,6 +110,7 @@ from .helpers import (
     validate_qris,
 )
 from .rating import ManualRatingSetupView, RatingAdminProductView, RatingRequestView
+from .tickets.store import get_ticket_store
 from .tickets.views import TicketPanelView, handle_ticket_modal_submit
 
 
@@ -3049,9 +3050,67 @@ def register_slash_commands(bot):
             description=embed_desc,
             color=0xDE4397,
         )
-        embed.set_footer(text=f"MedusaBlox Self-Order • Jam Admin: {work_start}–{work_end} WIB")
+        embed.set_footer(text=f"MedusaBlox Order & Support • Jam Admin: {work_start}–{work_end} WIB")
         await target_channel.send(embed=embed, view=TicketPanelView())
         await interaction.followup.send(
-            f"✅ Panel Self-Order Ticket berhasil dipasang di {target_channel.mention}.",
+            f"✅ Panel Ticket (Order Robux + Support / Limited) berhasil dipasang di {target_channel.mention}.",
             ephemeral=True,
         )
+
+    @bot.tree.command(
+        name="cs_mode",
+        description="Ubah cepat mode AI CS (misal saat on-duty kerjaan utama / sibuk)",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="OFF — Self-Order & Manual Admin Saja", value="OFF"),
+            app_commands.Choice(name="AUTO_AFTER_HOURS — Hanya Luar Jam Admin WIB", value="AUTO_AFTER_HOURS"),
+            app_commands.Choice(name="ON_DUTY_FALLBACK — Smart Fallback (Rekomendasi)", value="ON_DUTY_FALLBACK"),
+            app_commands.Choice(name="ALWAYS_ON — Mode Sibuk / AI Frontliner 24x7", value="ALWAYS_ON"),
+        ]
+    )
+    async def cs_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not interaction.guild:
+            await interaction.response.send_message("❌ Command ini hanya untuk di dalam server.", ephemeral=True)
+            return
+
+        updated = set_ticket_ai_config(interaction.guild.id, {"mode": mode.value})
+        await interaction.response.send_message(
+            f"✅ Mode AI CS server diubah ke **`{updated['mode']}`** dan otomatis disinkronkan ke Dashboard MedusaBlox.",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(
+        name="ai_resume",
+        description="Aktifkan kembali AI CS di channel ticket ini setelah human takeover",
+    )
+    async def ai_resume(interaction: discord.Interaction):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("❌ Gunakan command ini di dalam channel ticket.", ephemeral=True)
+            return
+
+        store = get_ticket_store()
+        ticket = await store.get_ticket(interaction.channel.id)
+        if not ticket:
+            await interaction.response.send_message("❌ Channel ini bukan ticket aktif `medusa-bot`.", ephemeral=True)
+            return
+
+        draft = await store.get_draft(interaction.channel.id)
+        if draft and int(draft.get("is_locked") or 0) == 1:
+            await interaction.response.send_message(
+                "⚠️ Draft sudah dikunci pasca bukti pembayaran — AI tidak diaktifkan kembali demi keamanan.",
+                ephemeral=True,
+            )
+            return
+
+        await store.update_ticket(
+            interaction.channel.id,
+            ai_paused=0,
+            paused_by=None,
+            status="COLLECTING" if ticket.get("status") == "ESCALATED_ADMIN" else ticket.get("status"),
+        )
+        await interaction.response.send_message("🤖 AI CS diaktifkan kembali untuk channel ticket ini.")

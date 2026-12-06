@@ -52,6 +52,8 @@ def extract_rating_metadata_from_message(message: Optional[discord.Message]) -> 
         "admin_mention": "-",
         "guild_id": None,
         "guild_name": None,
+        "ticket_channel_id": None,
+        "sibling_message_id": None,
     }
     if not message:
         return meta
@@ -64,6 +66,8 @@ def extract_rating_metadata_from_message(message: Optional[discord.Message]) -> 
         meta["admin_id"] = session.get("admin_id")
         meta["guild_id"] = session.get("guild_id")
         meta["guild_name"] = session.get("guild_name")
+        meta["ticket_channel_id"] = session.get("ticket_channel_id")
+        meta["sibling_message_id"] = session.get("sibling_message_id")
         if session.get("admin_mention"):
             meta["admin_mention"] = session["admin_mention"]
         elif meta["admin_id"]:
@@ -298,6 +302,176 @@ class RatingAdminProductView(discord.ui.View):
         )
 
 
+async def broadcast_rating_testimonial(
+    bot,
+    *,
+    buyer_mention: str,
+    buyer_avatar_url: Optional[str],
+    order_id: str,
+    product_name: str,
+    price_display: str,
+    admin_mention: str,
+    origin_guild_id: Optional[int],
+    origin_guild_name: str,
+    rating_value: int,
+    comment_text: str,
+) -> tuple[int, list[dict], str, discord.Embed]:
+    """
+    Shared broadcaster used by both customer RatingModal submission and
+    6-hour automatic 5-star fallback rating for completed tickets.
+    """
+    all_targets = get_all_rating_log_configs()
+    if origin_guild_id:
+        local_cfg = get_rating_log_config(int(origin_guild_id))
+        if local_cfg and not any(t["channel_id"] == local_cfg["channel_id"] for t in all_targets):
+            all_targets.append({
+                "guild_id": int(origin_guild_id),
+                "channel_id": local_cfg["channel_id"],
+            })
+
+    comment_box = comment_text.replace("```", "'''") if comment_text else "Terima kasih!"
+    stars_spaced = " ".join(["⭐"] * rating_value)
+    now_utc = datetime.now(timezone.utc)
+    now_ts = int(now_utc.timestamp())
+    avatar_url = buyer_avatar_url or "https://cdn.discordapp.com/embed/avatars/0.png"
+
+    v2_components = [
+        {
+            "type": 17,
+            "components": [
+                {
+                    "type": 9,
+                    "components": [
+                        {
+                            "type": 10,
+                            "content": (
+                                f"## ✨ Testimoni Baru\n"
+                                f"🧾 **Order ID :** {order_id}\n"
+                                f"📦 **Produk :** {product_name}\n"
+                                f"💰 **Harga :** 💵 {price_display}"
+                            ),
+                        }
+                    ],
+                    "accessory": {
+                        "type": 11,
+                        "media": {
+                            "url": avatar_url,
+                        },
+                    },
+                },
+                {"type": 14, "divider": True, "spacing": 1},
+                {"type": 10, "content": f"🌟 **Rating :** {stars_spaced}"},
+                {"type": 14, "divider": True, "spacing": 1},
+                {"type": 10, "content": f"💬 **Komentar**\n```\n{comment_box}\n```"},
+                {"type": 14, "divider": True, "spacing": 1},
+                {
+                    "type": 10,
+                    "content": (
+                        f"🛒 **Buyer :** {buyer_mention}\n"
+                        f"🛡️ **Admin Handler :** {admin_mention}\n"
+                        f"🌐 **Server Asal :** {origin_guild_name}\n"
+                        f"🕒 **Dikirim :** <t:{now_ts}:R>\n\n"
+                        f"-# Terima kasih sudah berbelanja! • Verified Customer • <t:{now_ts}:f>"
+                    ),
+                },
+            ],
+        }
+    ]
+
+    fallback_divider = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
+    testimoni_desc = (
+        f"🧾 **Order ID :** {order_id}\n"
+        f"📦 **Produk :** {product_name}\n"
+        f"💰 **Harga :** 💵 {price_display}\n"
+        f"{fallback_divider}\n"
+        f"🌟 **Rating :** {stars_spaced}\n"
+        f"{fallback_divider}\n"
+        f"💬 **Komentar**\n"
+        f"```\n{comment_box}\n```\n"
+        f"{fallback_divider}\n"
+        f"🛒 **Buyer :** {buyer_mention}\n"
+        f"🛡️ **Admin Handler :** {admin_mention}\n"
+        f"🌐 **Server Asal :** {origin_guild_name}\n"
+        f"🕒 **Dikirim :** <t:{now_ts}:R>"
+    )
+
+    fallback_embed = discord.Embed(
+        title="✨ Testimoni Baru",
+        description=testimoni_desc,
+        color=0x2B2D31,
+        timestamp=now_utc,
+    )
+    fallback_embed.set_thumbnail(url=avatar_url)
+    fallback_embed.set_footer(text="Terima kasih sudah berbelanja! • Verified Customer")
+
+    thank_you_embed = discord.Embed(
+        title="✨ Testimoni Terkirim!",
+        description=testimoni_desc,
+        color=0x2ECC71,
+        timestamp=now_utc,
+    )
+    thank_you_embed.set_thumbnail(url=avatar_url)
+    thank_you_embed.set_footer(text="Terima kasih sudah berbelanja! • Verified Customer")
+
+    sent_count = 0
+    for target in all_targets:
+        ch_id = target["channel_id"]
+        target_guild = bot.get_guild(target["guild_id"])
+        target_ch = target_guild.get_channel(ch_id) if target_guild else None
+        if not target_ch:
+            target_ch = bot.get_channel(ch_id)
+        if not target_ch:
+            try:
+                target_ch = await bot.fetch_channel(ch_id)
+            except Exception:
+                target_ch = None
+
+        if isinstance(target_ch, discord.TextChannel):
+            guild_me = target_ch.guild.me or target_ch.guild.get_member(bot.user.id)
+            if not guild_me:
+                continue
+            perms = target_ch.permissions_for(guild_me)
+            if perms.view_channel and perms.send_messages and perms.embed_links:
+                try:
+                    route = discord.http.Route(
+                        "POST",
+                        "/channels/{channel_id}/messages",
+                        channel_id=target_ch.id,
+                    )
+                    sent_data = await bot.http.request(
+                        route,
+                        json={
+                            "flags": 32768,
+                            "components": v2_components,
+                        },
+                    )
+                    sent_count += 1
+                    sent_msg_id = int(sent_data["id"]) if isinstance(sent_data, dict) and sent_data.get("id") else None
+                    if sent_msg_id:
+                        try:
+                            partial_msg = target_ch.get_partial_message(sent_msg_id)
+                            await partial_msg.add_reaction("✅")
+                            await partial_msg.add_reaction("❤️")
+                        except (discord.HTTPException, discord.Forbidden):
+                            pass
+                except Exception as v2_err:
+                    log_debug("rating.v2_send_fallback", channel=ch_id, error=str(v2_err))
+                    try:
+                        sent_msg = await target_ch.send(embed=fallback_embed)
+                        sent_count += 1
+                        try:
+                            await sent_msg.add_reaction("✅")
+                            await sent_msg.add_reaction("❤️")
+                        except (discord.HTTPException, discord.Forbidden):
+                            pass
+                    except Exception as e:
+                        log_debug("rating.send_broadcast_error", channel=ch_id, guild=target["guild_id"], error=str(e))
+            else:
+                log_debug("rating.broadcast_missing_perms", channel=ch_id, guild=target["guild_id"])
+
+    return sent_count, v2_components, testimoni_desc, thank_you_embed
+
+
 class RatingModal(discord.ui.Modal):
     def __init__(self, rating_value: int = 5, original_message: Optional[discord.Message] = None):
         stars_str = "⭐" * rating_value
@@ -329,176 +503,48 @@ class RatingModal(discord.ui.Modal):
         admin_mention = meta["admin_mention"]
         origin_guild_id = meta.get("guild_id") or (interaction.guild.id if interaction.guild else None)
         origin_guild_name = meta.get("guild_name") or (interaction.guild.name if interaction.guild else "MedusaBlox")
+        ticket_channel_id = meta.get("ticket_channel_id")
+        sibling_message_id = meta.get("sibling_message_id")
 
-        all_targets = get_all_rating_log_configs()
-        if origin_guild_id:
-            local_cfg = get_rating_log_config(int(origin_guild_id))
-            if local_cfg and not any(t["channel_id"] == local_cfg["channel_id"] for t in all_targets):
-                all_targets.append({
-                    "guild_id": int(origin_guild_id),
-                    "channel_id": local_cfg["channel_id"],
-                })
+        if ticket_channel_id:
+            from .tickets.store import get_ticket_store
 
-        if not all_targets:
-            await interaction.followup.send("❌ Channel log rating belum diset di server manapun. Gunakan `/ratingsetup` dulu.", ephemeral=True)
-            return
+            t_row = await get_ticket_store().get_ticket(int(ticket_channel_id))
+            if t_row and int(t_row.get("rating_submitted") or 0) == 1:
+                await interaction.followup.send(
+                    "✅ Kamu sudah mengirim rating untuk pesanan ini sebelumnya. Terima kasih banyak kak!",
+                    ephemeral=True,
+                )
+                return
 
         comment_text = (self.comment.value or "").strip()
-        comment_box = comment_text.replace("```", "'''") if comment_text else "Terima kasih!"
-        stars_spaced = " ".join(["⭐"] * rating_value)
-
-        now_utc = datetime.now(timezone.utc)
-        now_ts = int(now_utc.timestamp())
-        avatar_url = str(interaction.user.display_avatar.url)
-
-        v2_components = [
-            {
-                "type": 17,
-                "components": [
-                    {
-                        "type": 9,
-                        "components": [
-                            {
-                                "type": 10,
-                                "content": (
-                                    f"## ✨ Testimoni Baru\n"
-                                    f"🧾 **Order ID :** {order_id}\n"
-                                    f"📦 **Produk :** {product_name}\n"
-                                    f"💰 **Harga :** 💵 {price_display}"
-                                ),
-                            }
-                        ],
-                        "accessory": {
-                            "type": 11,
-                            "media": {
-                                "url": avatar_url,
-                            },
-                        },
-                    },
-                    {
-                        "type": 14,
-                        "divider": True,
-                        "spacing": 1,
-                    },
-                    {
-                        "type": 10,
-                        "content": f"🌟 **Rating :** {stars_spaced}",
-                    },
-                    {
-                        "type": 14,
-                        "divider": True,
-                        "spacing": 1,
-                    },
-                    {
-                        "type": 10,
-                        "content": f"💬 **Komentar**\n```\n{comment_box}\n```",
-                    },
-                    {
-                        "type": 14,
-                        "divider": True,
-                        "spacing": 1,
-                    },
-                    {
-                        "type": 10,
-                        "content": (
-                            f"🛒 **Buyer :** {interaction.user.mention}\n"
-                            f"🛡️ **Admin Handler :** {admin_mention}\n"
-                            f"🌐 **Server Asal :** {origin_guild_name}\n"
-                            f"🕒 **Dikirim :** <t:{now_ts}:R>\n\n"
-                            f"-# Terima kasih sudah berbelanja! • Verified Customer • <t:{now_ts}:f>"
-                        ),
-                    },
-                ],
-            }
-        ]
-
-        fallback_divider = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
-        testimoni_desc = (
-            f"🧾 **Order ID :** {order_id}\n"
-            f"📦 **Produk :** {product_name}\n"
-            f"💰 **Harga :** 💵 {price_display}\n"
-            f"{fallback_divider}\n"
-            f"🌟 **Rating :** {stars_spaced}\n"
-            f"{fallback_divider}\n"
-            f"💬 **Komentar**\n"
-            f"```\n{comment_box}\n```\n"
-            f"{fallback_divider}\n"
-            f"🛒 **Buyer :** {interaction.user.mention}\n"
-            f"🛡️ **Admin Handler :** {admin_mention}\n"
-            f"🌐 **Server Asal :** {origin_guild_name}\n"
-            f"🕒 **Dikirim :** <t:{now_ts}:R>"
+        sent_count, v2_components, _testimoni_desc, thank_you_embed = await broadcast_rating_testimonial(
+            interaction.client,
+            buyer_mention=interaction.user.mention,
+            buyer_avatar_url=str(interaction.user.display_avatar.url),
+            order_id=order_id,
+            product_name=product_name,
+            price_display=price_display,
+            admin_mention=admin_mention,
+            origin_guild_id=int(origin_guild_id) if origin_guild_id else None,
+            origin_guild_name=origin_guild_name,
+            rating_value=rating_value,
+            comment_text=comment_text,
         )
-
-        fallback_embed = discord.Embed(
-            title="✨ Testimoni Baru",
-            description=testimoni_desc,
-            color=0x2B2D31,
-            timestamp=now_utc,
-        )
-        fallback_embed.set_thumbnail(url=avatar_url)
-        fallback_embed.set_footer(text="Terima kasih sudah berbelanja! • Verified Customer")
-
-        sent_count = 0
-        for target in all_targets:
-            ch_id = target["channel_id"]
-            target_guild = interaction.client.get_guild(target["guild_id"])
-            target_ch = None
-            if target_guild:
-                target_ch = target_guild.get_channel(ch_id)
-            if not target_ch:
-                target_ch = interaction.client.get_channel(ch_id)
-            if not target_ch:
-                try:
-                    target_ch = await interaction.client.fetch_channel(ch_id)
-                except Exception:
-                    target_ch = None
-
-            if isinstance(target_ch, discord.TextChannel):
-                guild_me = target_ch.guild.me or target_ch.guild.get_member(interaction.client.user.id)
-                if not guild_me:
-                    continue
-                perms = target_ch.permissions_for(guild_me)
-                if perms.view_channel and perms.send_messages and perms.embed_links:
-                    try:
-                        route = discord.http.Route(
-                            "POST",
-                            "/channels/{channel_id}/messages",
-                            channel_id=target_ch.id,
-                        )
-                        sent_data = await interaction.client.http.request(
-                            route,
-                            json={
-                                "flags": 32768,
-                                "components": v2_components,
-                            },
-                        )
-                        sent_count += 1
-                        sent_msg_id = int(sent_data["id"]) if isinstance(sent_data, dict) and sent_data.get("id") else None
-                        if sent_msg_id:
-                            try:
-                                partial_msg = target_ch.get_partial_message(sent_msg_id)
-                                await partial_msg.add_reaction("✅")
-                                await partial_msg.add_reaction("❤️")
-                            except (discord.HTTPException, discord.Forbidden):
-                                pass
-                    except Exception as v2_err:
-                        log_debug("rating.v2_send_fallback", channel=ch_id, error=str(v2_err))
-                        try:
-                            sent_msg = await target_ch.send(embed=fallback_embed)
-                            sent_count += 1
-                            try:
-                                await sent_msg.add_reaction("✅")
-                                await sent_msg.add_reaction("❤️")
-                            except (discord.HTTPException, discord.Forbidden):
-                                pass
-                        except Exception as e:
-                            log_debug("rating.send_broadcast_error", channel=ch_id, guild=target["guild_id"], error=str(e))
-                else:
-                    log_debug("rating.broadcast_missing_perms", channel=ch_id, guild=target["guild_id"])
 
         if sent_count == 0:
-            await interaction.followup.send("❌ Gagal mengirim ulasan ke channel log rating. Pastikan bot memiliki izin di channel tujuan.", ephemeral=True)
+            await interaction.followup.send(
+                "❌ Gagal mengirim ulasan ke channel log rating. Pastikan `/ratingsetup` sudah diset dan bot punya izin.",
+                ephemeral=True,
+            )
             return
+
+        if ticket_channel_id:
+            from .tickets.store import get_ticket_store
+
+            await get_ticket_store().update_ticket(int(ticket_channel_id), rating_submitted=1)
+        if sibling_message_id:
+            delete_rating_session(int(sibling_message_id))
 
         log_debug(
             "rating.submitted",
@@ -510,17 +556,7 @@ class RatingModal(discord.ui.Modal):
             price=price_display,
             has_comment=bool(comment_text),
             sent_count=sent_count,
-            total_targets=len(all_targets),
         )
-
-        thank_you_embed = discord.Embed(
-            title="✨ Testimoni Terkirim!",
-            description=testimoni_desc,
-            color=0x2ECC71,
-            timestamp=now_utc,
-        )
-        thank_you_embed.set_thumbnail(url=avatar_url)
-        thank_you_embed.set_footer(text="Terima kasih sudah berbelanja! • Verified Customer")
 
         if target_message:
             delete_rating_session(target_message.id)

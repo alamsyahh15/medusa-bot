@@ -54,6 +54,7 @@ class TicketStore:
                         guild_id TEXT NOT NULL,
                         user_id TEXT NOT NULL,
                         username TEXT,
+                        ticket_type TEXT NOT NULL DEFAULT 'order',
                         status TEXT NOT NULL DEFAULT 'OPEN',
                         ai_paused INTEGER NOT NULL DEFAULT 0,
                         paused_by TEXT,
@@ -67,6 +68,13 @@ class TicketStore:
                         last_ai_msg_at INTEGER,
                         fallback_triggered INTEGER NOT NULL DEFAULT 0,
                         rolling_summary TEXT,
+                        completed_at INTEGER,
+                        auto_close_at INTEGER,
+                        rating_submitted INTEGER NOT NULL DEFAULT 0,
+                        rating_order_id TEXT,
+                        rating_admin_id TEXT,
+                        rating_ticket_message_id TEXT,
+                        rating_dm_message_id TEXT,
                         created_at INTEGER NOT NULL,
                         closed_at INTEGER
                     );
@@ -88,6 +96,8 @@ class TicketStore:
                         qris_status TEXT NOT NULL DEFAULT 'NONE',
                         order_number TEXT,
                         order_url TEXT,
+                        eligibility_status TEXT,
+                        eligibility_note TEXT,
                         payment_proof_url TEXT,
                         is_locked INTEGER NOT NULL DEFAULT 0,
                         updated_at INTEGER NOT NULL,
@@ -118,6 +128,24 @@ class TicketStore:
                 )
                 conn.commit()
                 # Idempotent column upgrades for existing local SQLite databases
+                existing_ticket_cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(tickets)").fetchall()
+                }
+                if "ticket_type" not in existing_ticket_cols:
+                    conn.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'order'")
+                for col_name, col_def in (
+                    ("completed_at", "INTEGER"),
+                    ("auto_close_at", "INTEGER"),
+                    ("rating_submitted", "INTEGER NOT NULL DEFAULT 0"),
+                    ("rating_order_id", "TEXT"),
+                    ("rating_admin_id", "TEXT"),
+                    ("rating_ticket_message_id", "TEXT"),
+                    ("rating_dm_message_id", "TEXT"),
+                ):
+                    if col_name not in existing_ticket_cols:
+                        conn.execute(f"ALTER TABLE tickets ADD COLUMN {col_name} {col_def}")
+
                 existing_cols = {
                     r["name"]
                     for r in conn.execute("PRAGMA table_info(ticket_order_drafts)").fetchall()
@@ -126,6 +154,10 @@ class TicketStore:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN order_number TEXT")
                 if "order_url" not in existing_cols:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN order_url TEXT")
+                if "eligibility_status" not in existing_cols:
+                    conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN eligibility_status TEXT")
+                if "eligibility_note" not in existing_cols:
+                    conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN eligibility_note TEXT")
                 conn.commit()
                 self._initialized = True
             finally:
@@ -152,18 +184,20 @@ class TicketStore:
         guild_id: int,
         user_id: int,
         username: str,
+        ticket_type: str = "order",
     ) -> dict:
         def _op(conn: sqlite3.Connection):
             ts = now_ts()
             cid = str(channel_id)
+            ttype = "support" if str(ticket_type).lower() == "support" else "order"
             conn.execute(
                 """
                 INSERT OR REPLACE INTO tickets (
-                    channel_id, guild_id, user_id, username, status, ai_paused,
+                    channel_id, guild_id, user_id, username, ticket_type, status, ai_paused,
                     last_customer_msg_at, created_at
-                ) VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'OPEN', 0, ?, ?)
                 """,
-                (cid, str(guild_id), str(user_id), username[:150], ts, ts),
+                (cid, str(guild_id), str(user_id), username[:150], ttype, ts, ts),
             )
             conn.execute(
                 """
@@ -218,6 +252,23 @@ class TicketStore:
 
         return await asyncio.to_thread(self._run, _op)
 
+    async def list_tickets_due_for_auto_close(self, current_ts: Optional[int] = None) -> list[dict]:
+        ts = int(current_ts if current_ts is not None else now_ts())
+
+        def _op(conn: sqlite3.Connection):
+            rows = conn.execute(
+                """
+                SELECT * FROM tickets
+                WHERE status = 'COMPLETED'
+                  AND auto_close_at IS NOT NULL
+                  AND auto_close_at <= ?
+                """,
+                (ts,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await asyncio.to_thread(self._run, _op)
+
     async def update_ticket(self, channel_id: int, **fields: Any) -> Optional[dict]:
         if not fields:
             return await self.get_ticket(channel_id)
@@ -236,6 +287,13 @@ class TicketStore:
             "last_ai_msg_at",
             "fallback_triggered",
             "rolling_summary",
+            "completed_at",
+            "auto_close_at",
+            "rating_submitted",
+            "rating_order_id",
+            "rating_admin_id",
+            "rating_ticket_message_id",
+            "rating_dm_message_id",
             "closed_at",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
@@ -276,6 +334,8 @@ class TicketStore:
             "qris_status",
             "order_number",
             "order_url",
+            "eligibility_status",
+            "eligibility_note",
             "payment_proof_url",
             "is_locked",
         }

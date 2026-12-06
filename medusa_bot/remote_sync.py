@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from typing import Optional
 
 import aiohttp
@@ -17,6 +18,9 @@ from .config import (
 from .stock import STOCK_INFO_FILE, apply_remote_stock_info
 
 _CURRENT_CONFIG_VERSION: Optional[str] = None
+_LIMITED_ITEMS_CACHE: list[dict] = []
+_LIMITED_ITEMS_CACHE_TS: float = 0.0
+_LIMITED_ITEMS_TTL_SECONDS: float = 60.0
 
 
 def _stringify_snowflakes(obj):
@@ -305,3 +309,38 @@ async def push_ticket_summary(session: Optional[aiohttp.ClientSession], payload:
     except Exception as e:
         print(f"⚠️ Ticket summary push skipped: {e}")
         return False
+
+
+async def fetch_in_stock_limited_items(
+    session: Optional[aiohttp.ClientSession],
+    force: bool = False,
+) -> tuple[bool, list[dict]]:
+    """
+    Fetches currently in-stock Limited Items from MedusaBlox Control Plane with a 60s in-memory cache.
+    Returns (ok, items) where items contain only customer-safe fields (item_name, roblox_asset_id, sell_price, status).
+    """
+    global _LIMITED_ITEMS_CACHE, _LIMITED_ITEMS_CACHE_TS
+
+    now = time.monotonic()
+    if not force and _LIMITED_ITEMS_CACHE_TS > 0 and (now - _LIMITED_ITEMS_CACHE_TS) < _LIMITED_ITEMS_TTL_SECONDS:
+        return True, list(_LIMITED_ITEMS_CACHE)
+
+    if not is_remote_sync_enabled() or session is None or session.closed:
+        return (len(_LIMITED_ITEMS_CACHE) > 0), list(_LIMITED_ITEMS_CACHE)
+
+    url = f"{MEDUSABLOX_CONFIG_API_URL}/limited-items"
+    try:
+        async with session.get(url, headers=_auth_headers()) as resp:
+            if resp.status != 200:
+                print(f"⚠️ Fetch limited-items HTTP {resp.status}")
+                return False, list(_LIMITED_ITEMS_CACHE)
+            body = await resp.json()
+            items = ((body.get("data") or {}).get("items") or []) if isinstance(body, dict) else []
+            if isinstance(items, list):
+                _LIMITED_ITEMS_CACHE = items
+                _LIMITED_ITEMS_CACHE_TS = now
+                return True, list(items)
+            return False, list(_LIMITED_ITEMS_CACHE)
+    except Exception as e:
+        print(f"⚠️ Fetch limited-items skipped: {e}")
+        return False, list(_LIMITED_ITEMS_CACHE)
