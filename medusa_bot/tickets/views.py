@@ -8,6 +8,7 @@ from ..config import (
     get_ticket_ai_config,
 )
 from ..helpers import (
+    extract_gamepass_id,
     extract_modal_attachment,
     extract_modal_values,
     format_rupiah,
@@ -22,6 +23,7 @@ from .manager import (
     close_ticket_channel,
     complete_ticket_order,
     compute_deterministic_quote,
+    compute_gamepass_price_with_tax,
     compute_quote_from_user_input,
     confirm_and_create_ticket_order,
     create_support_ticket_channel,
@@ -62,6 +64,7 @@ async def open_ticket_order_modal(
     default_username = str(defaults.get("roblox_username") or "").strip()
     default_amount = str(defaults.get("robux_amount") or "").strip()
     default_method = str(defaults.get("method") or "").strip().lower()
+    default_gamepass_id = str(defaults.get("gamepass_id") or "").strip()
 
     method_options = [
         {
@@ -110,6 +113,17 @@ async def open_ticket_order_modal(
     }
     if default_amount:
         amount_comp["value"] = default_amount
+
+    gamepass_comp: dict = {
+        "type": 4,
+        "custom_id": "gamepass_input",
+        "style": 1,
+        "placeholder": "https://roblox.com/game-pass/123456 atau 123456",
+        "required": False,
+        "max_length": 180,
+    }
+    if default_gamepass_id:
+        gamepass_comp["value"] = default_gamepass_id
 
     route = discord.http.Route(
         "POST",
@@ -175,6 +189,12 @@ async def open_ticket_order_modal(
                         "options": method_options,
                     },
                 },
+                {
+                    "type": 18,
+                    "label": "Link / ID Gamepass (Khusus Gamepass)",
+                    "description": "Opsional — kosongkan jika belum buat (bot hitung harga pajak 30% otomatis)",
+                    "component": gamepass_comp,
+                },
             ],
         },
     }
@@ -228,6 +248,20 @@ async def open_ticket_order_modal(
                                 "placeholder": "Group / Send / Gamepass",
                                 "required": True,
                                 **({"value": default_method or "group"}),
+                            }
+                        ],
+                    },
+                    {
+                        "type": 1,
+                        "components": [
+                            {
+                                "type": 4,
+                                "custom_id": "gamepass_input",
+                                "label": "Link / ID Gamepass (Khusus Gamepass, opsional)",
+                                "style": 1,
+                                "placeholder": "https://roblox.com/game-pass/123456 atau 123456",
+                                "required": False,
+                                **({"value": default_gamepass_id} if default_gamepass_id else {}),
                             }
                         ],
                     },
@@ -633,9 +667,11 @@ async def handle_ticket_modal_submit(
     raw_amount = (values.get("amount") or "").strip()
     raw_currency = (values.get("currency") or "robux").strip()
     raw_method = (values.get("method") or "").strip()
+    raw_gamepass = (values.get("gamepass_input") or "").strip()
 
     clean_username = sanitize_roblox_username(raw_username)
     norm_method = normalize_order_method(raw_method)
+    parsed_gamepass_id = extract_gamepass_id(raw_gamepass) if raw_gamepass else None
 
     if not clean_username:
         await interaction.response.send_message(
@@ -646,6 +682,12 @@ async def handle_ticket_modal_submit(
     if not norm_method:
         await interaction.response.send_message(
             "❌ Pilih salah satu metode ya: **Via Commun / Group Payout**, **Via Send**, atau **Gamepass**.",
+            ephemeral=True,
+        )
+        return True
+    if norm_method == "gamepass" and raw_gamepass and not parsed_gamepass_id:
+        await interaction.response.send_message(
+            "❌ Format Link / ID Gamepass tidak valid. Contoh: `https://www.roblox.com/game-pass/123456789` atau `123456789` (atau kosongkan dulu).",
             ephemeral=True,
         )
         return True
@@ -680,6 +722,7 @@ async def handle_ticket_modal_submit(
             initial_robux=parsed_robux,
             initial_username=clean_username,
             conversion_note=conversion_note,
+            initial_gamepass_id=parsed_gamepass_id if norm_method == "gamepass" else None,
         )
         if not channel:
             await interaction.followup.send(f"❌ {msg}", ephemeral=True)
@@ -721,6 +764,7 @@ async def handle_ticket_modal_submit(
         roblox_username=resolved_rblx,
         method=norm_method,
         robux_amount=parsed_robux,
+        gamepass_id=(parsed_gamepass_id or draft.get("gamepass_id")) if norm_method == "gamepass" else None,
         unit_rate=quote["unit_rate"],
         subtotal_idr=quote["subtotal_idr"],
         admin_fee_idr=quote["admin_fee_idr"],
@@ -764,9 +808,16 @@ async def handle_ticket_modal_submit(
         note_parts.append(f"💱 {conversion_note}")
     if quote.get("stock_warning"):
         note_parts.append(f"⚠️ {quote['stock_warning']}")
-    note_parts.append(
-        "Pesanan udah di-update! Langsung klik **✅ Konfirmasi & Buat Order** di bawah ini ya kak (nggak perlu scroll ke atas)."
-    )
+    if norm_method == "gamepass" and not updated_draft.get("gamepass_id"):
+        gp_price = compute_gamepass_price_with_tax(parsed_robux)
+        note_parts.append(
+            f"🎮 Buat Gamepass seharga **{format_robux_amount(gp_price)} Robux** (terima bersih {format_robux_amount(parsed_robux)} Robux), "
+            "lalu paste link/ID Gamepass di chat atau lewat **✏️ Ubah Order Lagi** sebelum Konfirmasi!"
+        )
+    else:
+        note_parts.append(
+            "Pesanan udah di-update! Langsung klik **✅ Konfirmasi & Buat Order** di bawah ini ya kak (nggak perlu scroll ke atas)."
+        )
 
     embed = build_draft_summary_embed(
         updated_ticket,

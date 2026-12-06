@@ -824,11 +824,34 @@ async def get_group_membership(session: aiohttp.ClientSession, group_id: str, us
     return memberships[0]
 
 
+def extract_gamepass_id(raw_value: Optional[str]) -> Optional[str]:
+    """
+    Extracts numeric Roblox Gamepass ID from a URL or plain ID string.
+    Examples:
+    - 'https://www.roblox.com/game-pass/123456789/Donate' -> '123456789'
+    - '123456789' -> '123456789'
+    """
+    text = str(raw_value or "").strip()
+    if not text:
+        return None
+    url_match = re.search(r"game-pass(?:es)?/(\d{4,20})", text, flags=re.IGNORECASE)
+    if url_match:
+        return url_match.group(1)
+    id_param = re.search(r"[?&](?:id|gamepass_id)=(\d{4,20})", text, flags=re.IGNORECASE)
+    if id_param:
+        return id_param.group(1)
+    plain = re.sub(r"\s+", "", text)
+    if plain.isdigit() and 4 <= len(plain) <= 20:
+        return plain
+    return None
+
+
 async def place_external_order(
     session: aiohttp.ClientSession,
     username: str,
     amount: int,
     method: Optional[str] = None,
+    gamepass_id: Optional[str] = None,
 ) -> Optional[dict]:
     headers = {
         "Accept": "application/json",
@@ -840,6 +863,8 @@ async def place_external_order(
     }
     if method:
         payload["method"] = method
+    if gamepass_id:
+        payload["gamepass_id"] = str(gamepass_id)
     log_debug("place_external_order.request", username=username, amount=amount, url=ROBLOX_EXTERNAL_ORDER_API)
     async with session.post(ROBLOX_EXTERNAL_ORDER_API, headers=headers, json=payload) as resp:
         log_debug("place_external_order.response", username=username, amount=amount, status=resp.status)

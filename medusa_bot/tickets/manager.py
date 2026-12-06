@@ -265,6 +265,14 @@ def compute_quote_from_user_input(
     return compute_deterministic_quote(method, value)
 
 
+def compute_gamepass_price_with_tax(net_robux: int) -> int:
+    """
+    Roblox deducts 30% tax on Gamepass sales; MedusaBlox covers tax so customer receives
+    exact net_robux by setting Gamepass price to ceil(net_robux / 0.7).
+    """
+    return int(math.ceil(max(1, int(net_robux)) / 0.7))
+
+
 def get_missing_draft_slots(draft: Optional[dict]) -> list[str]:
     draft = draft or {}
     missing = []
@@ -274,6 +282,8 @@ def get_missing_draft_slots(draft: Optional[dict]) -> list[str]:
         missing.append("method")
     if not draft.get("roblox_username"):
         missing.append("roblox_username")
+    if draft.get("method") == "gamepass" and not draft.get("gamepass_id"):
+        missing.append("gamepass_id")
     return missing
 
 
@@ -446,6 +456,22 @@ def build_draft_summary_embed(
         value=f"**{format_robux_amount(int(robux))} Robux**" if robux else "Belum diisi",
         inline=True,
     )
+    if method == "gamepass" and robux:
+        gp_price = compute_gamepass_price_with_tax(int(robux))
+        gp_id = draft.get("gamepass_id")
+        gp_val = (
+            f"[`{gp_id}`](https://www.roblox.com/game-pass/{gp_id})"
+            if gp_id
+            else f"⚠️ Belum diisi — buat Gamepass seharga **{format_robux_amount(gp_price)} Robux** lalu kirim link/ID-nya!"
+        )
+        embed.add_field(
+            name="🎮 Info Gamepass (Pajak 30% Ditanggung Medusa)",
+            value=(
+                f"Set Harga Gamepass: **{format_robux_amount(gp_price)} Robux** *(terima bersih {format_robux_amount(int(robux))} Robux)*\n"
+                f"Gamepass ID / Link: {gp_val}"
+            ),
+            inline=False,
+        )
     if total_idr:
         embed.add_field(
             name="Rincian Harga",
@@ -536,12 +562,18 @@ async def issue_qris_for_ticket_draft(
     method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
     order_number = draft.get("order_number")
     order_line = f"Order Number: `{order_number}`\n" if order_number else ""
+    gp_line = ""
+    if draft.get("method") == "gamepass" and draft.get("gamepass_id"):
+        gp_id = draft["gamepass_id"]
+        gp_price = compute_gamepass_price_with_tax(int(draft.get("robux_amount") or 0))
+        gp_line = f"Gamepass: [`{gp_id}`](https://www.roblox.com/game-pass/{gp_id}) *(Set harga {format_robux_amount(gp_price)} Robux)*\n"
     embed = discord.Embed(
         title=f"💳 QRIS Pembayaran — Revisi #{rev_no}",
         description=(
             f"{order_line}"
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
-            f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n\n"
+            f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
+            f"{gp_line}\n"
             f"Subtotal: {format_rupiah(subtotal_idr)}\n"
             f"Biaya Admin QRIS: {format_rupiah(int(draft.get('admin_fee_idr') or 0))}\n"
             f"**Total Transfer: {format_rupiah(total_idr)}**\n\n"
@@ -590,6 +622,19 @@ async def confirm_and_create_ticket_order(
 
     missing = get_missing_draft_slots(draft)
     if missing:
+        if missing == ["gamepass_id"] and draft.get("robux_amount"):
+            gp_price = compute_gamepass_price_with_tax(int(draft["robux_amount"]))
+            return {
+                "ok": False,
+                "error": "MISSING_GAMEPASS_ID",
+                "missing_slots": missing,
+                "gamepass_price_to_set": gp_price,
+                "message": (
+                    f"Link/ID Gamepass belum diisi nih kak! Buat Gamepass seharga **{format_robux_amount(gp_price)} Robux** "
+                    f"(pajak 30% ditanggung Medusa biar terima bersih {format_robux_amount(int(draft['robux_amount']))} Robux), "
+                    "terus paste link/ID Gamepass-nya di chat atau lewat tombol **✏️ Ubah Order** ya."
+                ),
+            }
         return {
             "ok": False,
             "error": "MISSING_SLOTS",
@@ -622,6 +667,7 @@ async def confirm_and_create_ticket_order(
                 username=str(draft["roblox_username"]),
                 amount=int(draft["robux_amount"]),
                 method=str(draft["method"]),
+                gamepass_id=draft.get("gamepass_id") if draft.get("method") == "gamepass" else None,
             )
             if isinstance(resp, dict) and resp.get("success") and isinstance(resp.get("data"), dict):
                 order_number = str(resp["data"].get("order_number") or "").strip() or None
@@ -672,6 +718,7 @@ async def create_ticket_channel(
     initial_robux: int,
     initial_username: str,
     conversion_note: Optional[str] = None,
+    initial_gamepass_id: Optional[str] = None,
 ) -> tuple[Optional[discord.TextChannel], str]:
     store = get_ticket_store()
     cfg = get_ticket_ai_config(guild.id)
@@ -749,6 +796,7 @@ async def create_ticket_channel(
         "roblox_username": resolved_rblx,
         "method": initial_method,
         "robux_amount": int(initial_robux),
+        "gamepass_id": initial_gamepass_id if initial_method == "gamepass" else None,
         "eligibility_status": elig_status,
         "eligibility_note": elig.get("summary"),
     }
@@ -852,11 +900,19 @@ async def create_ticket_channel(
         note_parts.append(f"💱 {conversion_note}")
     if quote_warning:
         note_parts.append(f"⚠️ {quote_warning}")
-    note_parts.append(
-        "• Udah bener semua? Langsung klik **✅ Konfirmasi & Buat Order** (atau ketik `benar` di chat) buat dapet QRIS!\n"
-        "• Salah nominal / mau ganti metode? Klik **✏️ Ubah Order** atau tulis di chat.\n"
-        "• Butuh bantuan langsung? Klik **🙋 Panggil Admin**."
-    )
+    if initial_method == "gamepass" and not initial_gamepass_id:
+        gp_price = compute_gamepass_price_with_tax(int(initial_robux))
+        note_parts.append(
+            f"🎮 **Langkah Gamepass:** Buat Gamepass seharga **{format_robux_amount(gp_price)} Robux** "
+            f"(pajak 30% ditanggung Medusa, kamu terima bersih {format_robux_amount(int(initial_robux))} Robux), "
+            "lalu paste link/ID Gamepass di chat atau lewat **✏️ Ubah Order** sebelum klik Konfirmasi!"
+        )
+    else:
+        note_parts.append(
+            "• Udah bener semua? Langsung klik **✅ Konfirmasi & Buat Order** (atau ketik `benar` di chat) buat dapet QRIS!"
+        )
+    note_parts.append("• Salah nominal / mau ganti metode? Klik **✏️ Ubah Order** atau tulis di chat.")
+    note_parts.append("• Butuh bantuan langsung? Klik **🙋 Panggil Admin**.")
 
     summary_embed = build_draft_summary_embed(
         ticket,
@@ -1570,6 +1626,7 @@ async def _sync_ticket_summary_to_web(
         "final_draft": {
             "revision_no": int(draft.get("revision_no") or 0) if draft else 0,
             "order_number": draft.get("order_number") if draft else None,
+            "gamepass_id": draft.get("gamepass_id") if draft else None,
             "roblox_username": draft.get("roblox_username") if draft else None,
             "method": draft.get("method") if draft else None,
             "robux_amount": draft.get("robux_amount") if draft else None,

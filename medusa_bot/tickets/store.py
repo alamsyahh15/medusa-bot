@@ -96,6 +96,7 @@ class TicketStore:
                         qris_status TEXT NOT NULL DEFAULT 'NONE',
                         order_number TEXT,
                         order_url TEXT,
+                        gamepass_id TEXT,
                         eligibility_status TEXT,
                         eligibility_note TEXT,
                         payment_proof_url TEXT,
@@ -154,6 +155,8 @@ class TicketStore:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN order_number TEXT")
                 if "order_url" not in existing_cols:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN order_url TEXT")
+                if "gamepass_id" not in existing_cols:
+                    conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN gamepass_id TEXT")
                 if "eligibility_status" not in existing_cols:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN eligibility_status TEXT")
                 if "eligibility_note" not in existing_cols:
@@ -334,6 +337,7 @@ class TicketStore:
             "qris_status",
             "order_number",
             "order_url",
+            "gamepass_id",
             "eligibility_status",
             "eligibility_note",
             "payment_proof_url",

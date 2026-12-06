@@ -2,7 +2,7 @@ import json
 from typing import Optional
 
 from ..config import get_ai_global_config, get_calc_min_robux, get_ticket_ai_config
-from ..tickets.manager import get_missing_draft_slots
+from ..tickets.manager import compute_gamepass_price_with_tax, get_missing_draft_slots
 from .guardrails import is_within_work_hours
 
 
@@ -24,6 +24,12 @@ def build_system_prompt(guild_id: int, ticket: dict, draft: Optional[dict]) -> s
             "roblox_username": (draft or {}).get("roblox_username"),
             "method": (draft or {}).get("method"),
             "robux_amount": (draft or {}).get("robux_amount"),
+            "gamepass_id": (draft or {}).get("gamepass_id"),
+            "gamepass_price_to_set": (
+                compute_gamepass_price_with_tax(int((draft or {})["robux_amount"]))
+                if (draft or {}).get("method") == "gamepass" and (draft or {}).get("robux_amount")
+                else None
+            ),
             "subtotal_idr": (draft or {}).get("subtotal_idr"),
             "admin_fee_idr": (draft or {}).get("admin_fee_idr"),
             "total_idr": (draft or {}).get("total_idr"),
@@ -52,9 +58,12 @@ def build_system_prompt(guild_id: int, ticket: dict, draft: Optional[dict]) -> s
         "  1. Jika `draft.eligibility_status == 'NOT_ELIGIBLE'` dan `draft.method == 'group'`: "
         "jelaskan singkat akun belum eligible Via Commun sehingga hanya bisa top up **Via Username (`Via Send`)**, "
         "dan saat customer setuju lanjut Via Username, panggil `update_order_draft(method='send')` lalu `confirm_and_create_order`.\n"
-        "  2. Jika draft sudah valid & customer konfirmasi ('ya', 'benar', 'lanjut', 'oke', 'gas', 'buatkan'), "
+        "  2. Jika `draft.method == 'gamepass'` dan `draft.gamepass_id` masih kosong: "
+        "arahkan customer buat Gamepass seharga `draft.gamepass_price_to_set` Robux (pajak 30% ditanggung Medusa biar terima bersih) lalu kirim link/ID Gamepass; "
+        "begitu customer kirim link/ID Gamepass, panggil `update_order_draft(gamepass_input=...)` lalu tawarkan/buatkan order.\n"
+        "  3. Jika draft sudah lengkap & customer konfirmasi ('ya', 'benar', 'lanjut', 'oke', 'gas', 'buatkan'), "
         "SEGERA panggil `confirm_and_create_order`.\n"
-        "  3. Jika customer mengubah nominal (Robux atau IDR) / metode / username, panggil `update_order_draft`.\n"
+        "  4. Jika customer mengubah nominal (Robux atau IDR) / metode / username, panggil `update_order_draft`.\n"
         "- Jika `ticket_type == 'support'`: Customer bisa bertanya seputar **Limited Item in-stock**, stok Robux, kelayakan akun, atau kendala order.\n"
         "  1. Untuk SEMUA pertanyaan tentang Limited Item (ada stok apa aja / apakah item X ada / harga jual limited), "
         "WAJIB panggil tool `check_limited_items` (JANGAN pernah mengarang daftar atau harga limited!).\n"

@@ -3,7 +3,7 @@ from typing import Any
 import discord
 
 from ..config import get_calc_min_robux, get_calc_rates
-from ..helpers import format_rupiah, sanitize_roblox_username
+from ..helpers import extract_gamepass_id, format_rupiah, sanitize_roblox_username
 from ..remote_sync import fetch_in_stock_limited_items
 from ..stock import format_robux_amount, load_stock_info
 from ..tickets.manager import (
@@ -11,6 +11,7 @@ from ..tickets.manager import (
     SELF_ORDER_METHODS,
     check_username_commun_eligibility,
     compute_deterministic_quote,
+    compute_gamepass_price_with_tax,
     compute_quote_from_user_input,
     confirm_and_create_ticket_order,
     escalate_ticket,
@@ -47,6 +48,10 @@ TOOL_DEFINITIONS: list[dict] = [
                 "roblox_username": {
                     "type": "string",
                     "description": "Username akun Roblox tujuan.",
+                },
+                "gamepass_input": {
+                    "type": "string",
+                    "description": "Link atau ID Gamepass Roblox jika metode adalah 'gamepass' (contoh: 'https://www.roblox.com/game-pass/123456' atau '123456').",
                 },
             },
             "required": [],
@@ -161,6 +166,14 @@ async def execute_tool(
         clean_username = sanitize_roblox_username(str(raw_username)) if raw_username else None
         final_username = clean_username or draft.get("roblox_username")
 
+        raw_gamepass = args.get("gamepass_input")
+        parsed_gamepass_id = extract_gamepass_id(str(raw_gamepass)) if raw_gamepass else None
+        final_gamepass_id = (
+            parsed_gamepass_id or draft.get("gamepass_id")
+            if final_method == "gamepass"
+            else None
+        )
+
         budget_idr = args.get("budget_idr")
         new_amount = args.get("robux_amount")
         final_amount = prev_amount
@@ -192,6 +205,11 @@ async def execute_tool(
             updates["method"] = final_method
         if final_amount:
             updates["robux_amount"] = int(final_amount)
+        if final_method == "gamepass":
+            if final_gamepass_id:
+                updates["gamepass_id"] = final_gamepass_id
+        elif raw_method:
+            updates["gamepass_id"] = None
 
         # Auto-check Via Commun eligibility whenever method is 'group' (or username changed)
         elig_info = None
@@ -249,6 +267,12 @@ async def execute_tool(
         updated_draft = await store.upsert_draft(channel.id, **updates)
         missing = get_missing_draft_slots(updated_draft)
 
+        gp_price = (
+            compute_gamepass_price_with_tax(int(updated_draft["robux_amount"]))
+            if updated_draft.get("method") == "gamepass" and updated_draft.get("robux_amount")
+            else None
+        )
+
         return {
             "ok": True,
             "revision_no": int(updated_draft.get("revision_no") or 0),
@@ -260,11 +284,13 @@ async def execute_tool(
                 and updated_draft.get("eligibility_status") == "NOT_ELIGIBLE"
             ),
             "fallback_send_quote": fallback_send_quote,
+            "gamepass_price_to_set": gp_price,
             "draft": {
                 "roblox_username": updated_draft.get("roblox_username"),
                 "method": updated_draft.get("method"),
                 "method_label": SELF_ORDER_METHOD_LABELS.get(updated_draft.get("method"), updated_draft.get("method")),
                 "robux_amount": updated_draft.get("robux_amount"),
+                "gamepass_id": updated_draft.get("gamepass_id"),
                 "subtotal_formatted": format_rupiah(int(updated_draft["subtotal_idr"])) if updated_draft.get("subtotal_idr") else None,
                 "admin_fee_formatted": format_rupiah(int(updated_draft["admin_fee_idr"])) if updated_draft.get("admin_fee_idr") else None,
                 "total_formatted": format_rupiah(int(updated_draft["total_idr"])) if updated_draft.get("total_idr") else None,
