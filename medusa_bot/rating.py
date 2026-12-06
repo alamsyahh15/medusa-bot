@@ -53,6 +53,7 @@ def extract_rating_metadata_from_message(message: Optional[discord.Message]) -> 
         "guild_id": None,
         "guild_name": None,
         "ticket_channel_id": None,
+        "sibling_channel_id": None,
         "sibling_message_id": None,
     }
     if not message:
@@ -67,6 +68,7 @@ def extract_rating_metadata_from_message(message: Optional[discord.Message]) -> 
         meta["guild_id"] = session.get("guild_id")
         meta["guild_name"] = session.get("guild_name")
         meta["ticket_channel_id"] = session.get("ticket_channel_id")
+        meta["sibling_channel_id"] = session.get("sibling_channel_id")
         meta["sibling_message_id"] = session.get("sibling_message_id")
         if session.get("admin_mention"):
             meta["admin_mention"] = session["admin_mention"]
@@ -504,6 +506,7 @@ class RatingModal(discord.ui.Modal):
         origin_guild_id = meta.get("guild_id") or (interaction.guild.id if interaction.guild else None)
         origin_guild_name = meta.get("guild_name") or (interaction.guild.name if interaction.guild else "MedusaBlox")
         ticket_channel_id = meta.get("ticket_channel_id")
+        sibling_channel_id = meta.get("sibling_channel_id")
         sibling_message_id = meta.get("sibling_message_id")
 
         if ticket_channel_id:
@@ -586,6 +589,36 @@ class RatingModal(discord.ui.Modal):
                             await target_message.delete()
                         except Exception:
                             pass
+
+        # Auto-sync the paired message (DM <-> Ticket channel) so both update immediately & remove the dropdown
+        if sibling_channel_id and sibling_message_id:
+            try:
+                sib_route = discord.http.Route(
+                    "PATCH",
+                    "/channels/{channel_id}/messages/{message_id}",
+                    channel_id=int(sibling_channel_id),
+                    message_id=int(sibling_message_id),
+                )
+                await interaction.client.http.request(
+                    sib_route,
+                    json={
+                        "flags": 32768,
+                        "content": "",
+                        "embeds": [],
+                        "components": v2_components,
+                    },
+                )
+            except Exception:
+                try:
+                    sib_ch = interaction.client.get_channel(int(sibling_channel_id)) or await interaction.client.fetch_channel(int(sibling_channel_id))
+                    if hasattr(sib_ch, "get_partial_message"):
+                        await sib_ch.get_partial_message(int(sibling_message_id)).edit(
+                            content=None,
+                            embed=thank_you_embed,
+                            view=None,
+                        )
+                except Exception as sib_err:
+                    log_debug("rating.sync_sibling_error", error=str(sib_err))
 
         await interaction.followup.send("✅ Rating dan testimoni berhasil dikirim. Terima kasih!", ephemeral=True)
 

@@ -1281,12 +1281,20 @@ async def complete_ticket_order(
     }
     save_rating_session(
         ticket_msg.id,
-        {**base_session, "sibling_message_id": dm_msg.id if dm_msg else None},
+        {
+            **base_session,
+            "sibling_channel_id": dm_msg.channel.id if dm_msg else None,
+            "sibling_message_id": dm_msg.id if dm_msg else None,
+        },
     )
     if dm_msg:
         save_rating_session(
             dm_msg.id,
-            {**base_session, "sibling_message_id": ticket_msg.id},
+            {
+                **base_session,
+                "sibling_channel_id": ticket_msg.channel.id,
+                "sibling_message_id": ticket_msg.id,
+            },
         )
 
     updated_ticket = await store.update_ticket(
@@ -1355,7 +1363,7 @@ async def run_ticket_auto_close_sweep(bot) -> None:
                 admin_id = ticket.get("rating_admin_id")
                 admin_mention = f"<@{admin_id}>" if admin_id else "Admin MedusaBlox"
 
-                sent_count, _v2, _desc, _ty = await broadcast_rating_testimonial(
+                sent_count, v2_components, _desc, thank_you_embed = await broadcast_rating_testimonial(
                     bot,
                     buyer_mention=buyer_mention,
                     buyer_avatar_url=buyer_avatar,
@@ -1373,6 +1381,36 @@ async def run_ticket_auto_close_sweep(bot) -> None:
                     f"rating=5 comment='Terima Kasih Admin!!' sent={sent_count}"
                 )
                 await store.update_ticket(channel_id, rating_submitted=1)
+
+                # Also sync the DM rating message so it no longer shows a stale dropdown
+                dm_mid = ticket.get("rating_dm_message_id")
+                if dm_mid and str(dm_mid).isdigit() and user_obj is not None:
+                    try:
+                        dm_ch = user_obj.dm_channel or await user_obj.create_dm()
+                        dm_route = discord.http.Route(
+                            "PATCH",
+                            "/channels/{channel_id}/messages/{message_id}",
+                            channel_id=dm_ch.id,
+                            message_id=int(dm_mid),
+                        )
+                        try:
+                            await bot.http.request(
+                                dm_route,
+                                json={
+                                    "flags": 32768,
+                                    "content": "",
+                                    "embeds": [],
+                                    "components": v2_components,
+                                },
+                            )
+                        except Exception:
+                            await dm_ch.get_partial_message(int(dm_mid)).edit(
+                                content=None,
+                                embed=thank_you_embed,
+                                view=None,
+                            )
+                    except Exception:
+                        pass
 
             # Clean up pending rating sessions for this ticket
             for msg_key in ("rating_ticket_message_id", "rating_dm_message_id"):
