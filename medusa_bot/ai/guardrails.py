@@ -8,18 +8,19 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "gemini-3.5-flash-lite": (0.30, 2.50),
-    "gemini-3.1-flash-lite": (0.25, 1.50),
-    "gemini-3.5-flash": (1.50, 9.00),
-    "gemini-3.8-flash": (0.75, 3.75),
-    "gemini-2.5-flash-lite": (0.10, 0.40),
-    "gemini-2.0-flash-lite": (0.075, 0.30),
-    "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.0-flash": (0.10, 0.40),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1-nano": (0.10, 0.40),
+# (uncached_input_per_1M, cached_input_per_1M, output_per_1M) in USD
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
+    "gemini-3.5-flash": (1.50, 0.15, 9.00),
+    "gemini-3.8-flash": (0.75, 0.075, 3.75),
+    "gemini-2.5-flash-lite": (0.10, 0.01, 0.40),
+    "gemini-2.0-flash-lite": (0.075, 0.01875, 0.30),
+    "gemini-2.5-flash": (0.30, 0.03, 2.50),
+    "gemini-2.0-flash": (0.10, 0.025, 0.40),
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
+    "gpt-4.1-nano": (0.10, 0.025, 0.40),
 }
 
 
@@ -57,16 +58,27 @@ def is_within_work_hours(ticket_cfg: dict, now_dt: Optional[datetime] = None) ->
     return now_minutes >= start_min or now_minutes < end_min
 
 
-def estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int) -> float:
+def estimate_cost_usd(
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+) -> float:
     model_key = (model_name or "").strip().lower()
-    in_price, out_price = (0.30, 2.50)
-    for prefix, rates in MODEL_PRICING_PER_1M.items():
+    in_price, cached_price, out_price = (0.30, 0.03, 2.50)
+    for prefix, rates in sorted(MODEL_PRICING_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True):
         if model_key.startswith(prefix):
-            in_price, out_price = rates
+            in_price, cached_price, out_price = rates
             break
-    cost = (max(0, prompt_tokens) / 1_000_000.0) * in_price + (
-        max(0, completion_tokens) / 1_000_000.0
-    ) * out_price
+    safe_prompt = max(0, int(prompt_tokens))
+    safe_cached = min(safe_prompt, max(0, int(cached_tokens)))
+    uncached_input = safe_prompt - safe_cached
+    safe_completion = max(0, int(completion_tokens))
+    cost = (
+        (uncached_input / 1_000_000.0) * in_price
+        + (safe_cached / 1_000_000.0) * cached_price
+        + (safe_completion / 1_000_000.0) * out_price
+    )
     return round(cost, 6)
 
 

@@ -60,8 +60,10 @@ class TicketStore:
                         paused_by TEXT,
                         ai_turn_count INTEGER NOT NULL DEFAULT 0,
                         prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        cached_tokens INTEGER NOT NULL DEFAULT 0,
                         completion_tokens INTEGER NOT NULL DEFAULT 0,
                         estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                        ai_model TEXT,
                         escalated_reason TEXT,
                         last_customer_msg_at INTEGER,
                         last_admin_msg_at INTEGER,
@@ -121,6 +123,7 @@ class TicketStore:
                     CREATE TABLE IF NOT EXISTS ai_daily_usage (
                         date_wib TEXT PRIMARY KEY,
                         prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        cached_tokens INTEGER NOT NULL DEFAULT 0,
                         completion_tokens INTEGER NOT NULL DEFAULT 0,
                         requests_count INTEGER NOT NULL DEFAULT 0,
                         estimated_cost_usd REAL NOT NULL DEFAULT 0.0
@@ -136,6 +139,8 @@ class TicketStore:
                 if "ticket_type" not in existing_ticket_cols:
                     conn.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'order'")
                 for col_name, col_def in (
+                    ("cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ai_model", "TEXT"),
                     ("completed_at", "INTEGER"),
                     ("auto_close_at", "INTEGER"),
                     ("rating_submitted", "INTEGER NOT NULL DEFAULT 0"),
@@ -146,6 +151,13 @@ class TicketStore:
                 ):
                     if col_name not in existing_ticket_cols:
                         conn.execute(f"ALTER TABLE tickets ADD COLUMN {col_name} {col_def}")
+
+                existing_daily_cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(ai_daily_usage)").fetchall()
+                }
+                if "cached_tokens" not in existing_daily_cols:
+                    conn.execute("ALTER TABLE ai_daily_usage ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
 
                 existing_cols = {
                     r["name"]
@@ -282,8 +294,10 @@ class TicketStore:
             "paused_by",
             "ai_turn_count",
             "prompt_tokens",
+            "cached_tokens",
             "completion_tokens",
             "estimated_cost_usd",
+            "ai_model",
             "escalated_reason",
             "last_customer_msg_at",
             "last_admin_msg_at",
@@ -427,44 +441,57 @@ class TicketStore:
         prompt_tokens: int,
         completion_tokens: int,
         estimated_cost_usd: float,
+        cached_tokens: int = 0,
+        ai_model: Optional[str] = None,
     ) -> None:
         date_key = today_wib_str()
 
         def _op(conn: sqlite3.Connection):
             cid = str(channel_id)
+            safe_prompt = max(0, int(prompt_tokens))
+            safe_cached = min(safe_prompt, max(0, int(cached_tokens)))
+            safe_completion = max(0, int(completion_tokens))
+            safe_cost = max(0.0, float(estimated_cost_usd))
+            clean_model = (str(ai_model).strip()[:80]) if ai_model else None
             conn.execute(
                 """
                 UPDATE tickets
                 SET ai_turn_count = ai_turn_count + 1,
                     prompt_tokens = prompt_tokens + ?,
+                    cached_tokens = cached_tokens + ?,
                     completion_tokens = completion_tokens + ?,
                     estimated_cost_usd = estimated_cost_usd + ?,
+                    ai_model = COALESCE(?, ai_model),
                     last_ai_msg_at = ?
                 WHERE channel_id = ?
                 """,
                 (
-                    max(0, int(prompt_tokens)),
-                    max(0, int(completion_tokens)),
-                    max(0.0, float(estimated_cost_usd)),
+                    safe_prompt,
+                    safe_cached,
+                    safe_completion,
+                    safe_cost,
+                    clean_model,
                     now_ts(),
                     cid,
                 ),
             )
             conn.execute(
                 """
-                INSERT INTO ai_daily_usage (date_wib, prompt_tokens, completion_tokens, requests_count, estimated_cost_usd)
-                VALUES (?, ?, ?, 1, ?)
+                INSERT INTO ai_daily_usage (date_wib, prompt_tokens, cached_tokens, completion_tokens, requests_count, estimated_cost_usd)
+                VALUES (?, ?, ?, ?, 1, ?)
                 ON CONFLICT(date_wib) DO UPDATE SET
                     prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                    cached_tokens = cached_tokens + excluded.cached_tokens,
                     completion_tokens = completion_tokens + excluded.completion_tokens,
                     requests_count = requests_count + 1,
                     estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd
                 """,
                 (
                     date_key,
-                    max(0, int(prompt_tokens)),
-                    max(0, int(completion_tokens)),
-                    max(0.0, float(estimated_cost_usd)),
+                    safe_prompt,
+                    safe_cached,
+                    safe_completion,
+                    safe_cost,
                 ),
             )
 
@@ -483,6 +510,7 @@ class TicketStore:
             return {
                 "date_wib": key,
                 "prompt_tokens": 0,
+                "cached_tokens": 0,
                 "completion_tokens": 0,
                 "requests_count": 0,
                 "estimated_cost_usd": 0.0,

@@ -21,6 +21,7 @@ class LLMResponse:
     text: str = ""
     tool_calls: list[ToolCallRequest] = field(default_factory=list)
     prompt_tokens: int = 0
+    cached_tokens: int = 0
     completion_tokens: int = 0
     raw_turn: Any = None
 
@@ -183,11 +184,17 @@ class LLMClient:
                     )
 
         usage = data.get("usageMetadata") or {}
+        prompt_tokens = int(usage.get("promptTokenCount") or 0)
+        cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
+        completion_tokens = int(usage.get("candidatesTokenCount") or 0) + int(
+            usage.get("thoughtsTokenCount") or 0
+        )
         return LLMResponse(
             text="\n".join(text_chunks).strip(),
             tool_calls=tool_calls,
-            prompt_tokens=int(usage.get("promptTokenCount") or 0),
-            completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+            prompt_tokens=prompt_tokens,
+            cached_tokens=min(prompt_tokens, max(0, cached_tokens)),
+            completion_tokens=completion_tokens,
             raw_turn={"role": "model", "parts": parts} if parts else None,
         )
 
@@ -250,10 +257,18 @@ class LLMClient:
             )
 
         usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        cached_tokens = int(
+            prompt_details.get("cached_tokens")
+            or usage.get("prompt_cache_hit_tokens")
+            or 0
+        )
         return LLMResponse(
             text=text,
             tool_calls=tool_calls,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            prompt_tokens=prompt_tokens,
+            cached_tokens=min(prompt_tokens, max(0, cached_tokens)),
             completion_tokens=int(usage.get("completion_tokens") or 0),
             raw_turn=msg_obj if msg_obj else None,
         )

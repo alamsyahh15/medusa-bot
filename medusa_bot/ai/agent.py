@@ -215,6 +215,7 @@ async def process_debounced_customer_message(
     llm = LLMClient(session)
     extra_turns: list[dict] = []
     total_prompt_tokens = 0
+    total_cached_tokens = 0
     total_completion_tokens = 0
     final_reply_text = ""
 
@@ -228,6 +229,7 @@ async def process_debounced_customer_message(
                     extra_turns=extra_turns,
                 )
                 total_prompt_tokens += resp.prompt_tokens
+                total_cached_tokens += resp.cached_tokens
                 total_completion_tokens += resp.completion_tokens
 
                 if not resp.tool_calls:
@@ -260,11 +262,23 @@ async def process_debounced_customer_message(
         await channel.send(build_static_fallback_message("API_ERROR", ticket_cfg))
         return
 
-    est_cost = estimate_cost_usd(model_name, total_prompt_tokens, total_completion_tokens)
-    await store.record_ai_usage(channel_id, total_prompt_tokens, total_completion_tokens, est_cost)
+    est_cost = estimate_cost_usd(
+        model_name,
+        total_prompt_tokens,
+        total_completion_tokens,
+        cached_tokens=total_cached_tokens,
+    )
+    await store.record_ai_usage(
+        channel_id,
+        total_prompt_tokens,
+        total_completion_tokens,
+        est_cost,
+        cached_tokens=total_cached_tokens,
+        ai_model=model_name,
+    )
     print(
         f"🤖 [AI CS] replied ch={channel_id} provider={provider} model={model_name} "
-        f"in={total_prompt_tokens} out={total_completion_tokens} cost=${est_cost:.5f}"
+        f"in={total_prompt_tokens} cached={total_cached_tokens} out={total_completion_tokens} cost=${est_cost:.5f}"
     )
 
     fresh_ticket = await store.get_ticket(channel_id)
