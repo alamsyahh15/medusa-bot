@@ -42,6 +42,10 @@ def build_system_prompt(guild_id: int, ticket: dict, draft: Optional[dict]) -> s
     return (
         "Kamu adalah AI Customer Service resmi MedusaBlox di channel ticket Discord.\n"
         f"Gaya bahasa: {tone}\n\n"
+        "=== ATURAN PANJANG BALASAN (WAJIB SINGKAT!) ===\n"
+        "- Balas SUPER SINGKAT seperti chat admin di Discord/WA: **MAKSIMAL 1–2 kalimat pendek** (atau maks 3 bullet singkat jika daftar Limited Item).\n"
+        "- JANGAN mengulang rincian order panjang yang sudah tertulis di embed kartu di atas.\n"
+        "- Langsung ke inti: jawab/aksi + 1 pertanyaan penutup singkat (contoh: 'Sip kak, udah diubah jadi **500 Robux Via Commun** (Total **Rp 74.015**). Langsung gas QRIS?').\n\n"
         "=== ALUR UTAMA ===\n"
         "- Jika `ticket_type == 'order'`: Customer sudah mengisi form order saat buka ticket. "
         "Jangan mengulang tanya data yang sudah lengkap. Tugas utamamu:\n"
@@ -73,10 +77,15 @@ def build_system_prompt(guild_id: int, ticket: dict, draft: Optional[dict]) -> s
 def build_conversation_messages(
     recent_messages: list[dict],
     rolling_summary: Optional[str] = None,
+    current_user_text: Optional[str] = None,
 ) -> list[dict]:
-    result: list[dict] = []
+    """
+    Merges consecutive same-role messages and guarantees the final turn is always 'user'
+    (prevents Gemini HTTP 400 when a previous reply finishes while the customer is still typing).
+    """
+    raw_turns: list[dict] = []
     if rolling_summary:
-        result.append(
+        raw_turns.append(
             {
                 "role": "user",
                 "content": f"[Ringkasan Percakapan Sebelumnya]\n{rolling_summary}",
@@ -88,10 +97,24 @@ def build_conversation_messages(
         content = (msg.get("content") or "").strip()
         if not content:
             continue
-        if role == "assistant":
-            result.append({"role": "assistant", "content": content})
-        elif role == "admin":
-            result.append({"role": "assistant", "content": f"[Admin]: {content}"})
+        mapped_role = "assistant" if role in ("assistant", "admin") else "user"
+        text = f"[Admin]: {content}" if role == "admin" else content
+        raw_turns.append({"role": mapped_role, "content": text})
+
+    # Merge consecutive turns with identical role
+    merged: list[dict] = []
+    for turn in raw_turns:
+        if merged and merged[-1]["role"] == turn["role"]:
+            merged[-1]["content"] = f"{merged[-1]['content']}\n{turn['content']}"
         else:
-            result.append({"role": "user", "content": content})
-    return result
+            merged.append(dict(turn))
+
+    # Guarantee conversation ends with a 'user' turn carrying the latest debounced message
+    latest_text = (current_user_text or "").strip()
+    if latest_text:
+        if not merged or merged[-1]["role"] != "user":
+            merged.append({"role": "user", "content": latest_text})
+        elif latest_text not in merged[-1]["content"]:
+            merged[-1]["content"] = f"{merged[-1]['content']}\n{latest_text}"
+
+    return merged

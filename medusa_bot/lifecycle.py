@@ -1,6 +1,6 @@
 from discord.ext import tasks
 
-from .ai import handle_ticket_message_event, run_sla_fallback_sweep
+from .ai import handle_ticket_message_event, handle_ticket_typing_event, run_sla_fallback_sweep
 from .config import (
     BOT_CONFIG_SYNC_INTERVAL_SECONDS,
     get_autodelete_config,
@@ -113,6 +113,10 @@ def register_lifecycle(bot):
         deleted = await handle_autodelete_message(message)
         if not deleted:
             await handle_sticky_on_message(bot, message)
+
+    @bot.listen("on_typing")
+    async def on_typing_ticket_debounce(channel, user, _when):
+        await handle_ticket_typing_event(bot, channel, user)
 
     @bot.listen("on_message_edit")
     async def on_message_edit_autodelete(_before, after):

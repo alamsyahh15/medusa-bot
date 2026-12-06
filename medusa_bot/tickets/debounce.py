@@ -62,6 +62,26 @@ class ChannelMessageDebouncer:
 
         buf.timer_task = asyncio.create_task(self._delayed_flush(channel_id, delay))
 
+    def extend_on_typing(self, channel_id: int, extra_seconds: float = 4.0) -> None:
+        """
+        Extends an active debounce timer while the customer is still typing,
+        bounded by max_wait_seconds so fragmented multi-bubble messages coalesce cleanly.
+        """
+        buf = self._buffers.get(channel_id)
+        if not buf or not buf.messages or not buf.timer_task or buf.timer_task.done():
+            return
+
+        debounce_sec, max_wait_sec = self._get_timing()
+        max_wait_sec = max(float(debounce_sec) + 2.0, float(max_wait_sec))
+        elapsed = time.monotonic() - buf.first_ts
+        remaining_max = max_wait_sec - elapsed
+        if remaining_max <= 0.5:
+            return
+
+        delay = min(max(2.0, float(extra_seconds)), remaining_max)
+        buf.timer_task.cancel()
+        buf.timer_task = asyncio.create_task(self._delayed_flush(channel_id, delay))
+
     def cancel_channel(self, channel_id: int) -> None:
         buf = self._buffers.get(channel_id)
         if not buf:

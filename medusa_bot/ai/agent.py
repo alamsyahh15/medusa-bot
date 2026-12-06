@@ -206,7 +206,11 @@ async def process_debounced_customer_message(
         recent_messages = [{"role": "user", "content": combined_text}]
 
     system_prompt = build_system_prompt(guild.id, ticket, draft)
-    conv_messages = build_conversation_messages(recent_messages, rolling_summary=ticket.get("rolling_summary"))
+    conv_messages = build_conversation_messages(
+        recent_messages,
+        rolling_summary=ticket.get("rolling_summary"),
+        current_user_text=combined_text,
+    )
 
     llm = LLMClient(session)
     extra_turns: list[dict] = []
@@ -271,6 +275,25 @@ async def process_debounced_customer_message(
     if reply_clean:
         await channel.send(reply_clean[:1950])
         await store.append_message(channel_id, role="assistant", content=reply_clean, author_name="MedusaBlox AI CS")
+
+
+async def handle_ticket_typing_event(bot, channel, user) -> None:
+    """
+    When the ticket customer is actively typing while a debounce timer is running,
+    extend the debounce window slightly so multi-bubble messages stay grouped into 1 AI call.
+    """
+    if not channel or not user or getattr(user, "bot", False):
+        return
+    if not isinstance(channel, discord.TextChannel):
+        return
+    debouncer: Optional[ChannelMessageDebouncer] = getattr(bot, "ticket_debouncer", None)
+    if debouncer is None:
+        return
+    store = get_ticket_store()
+    ticket = await store.get_ticket(channel.id)
+    if not ticket or str(user.id) != str(ticket.get("user_id")):
+        return
+    debouncer.extend_on_typing(channel.id, extra_seconds=4.0)
 
 
 async def run_sla_fallback_sweep(bot) -> None:

@@ -54,8 +54,8 @@ AI_HTTP_TIMEOUT_SECONDS = max(10, int(os.getenv("AI_HTTP_TIMEOUT_SECONDS", "30")
 DEFAULT_AI_GLOBAL_CONFIG = {
     "provider": os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
     "model_name": os.getenv("AI_MODEL_NAME", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
-    "debounce_seconds": 5,
-    "max_wait_seconds": 12,
+    "debounce_seconds": 8,
+    "max_wait_seconds": 18,
     "max_turns_per_ticket": 15,
     "daily_token_budget": 500000,
     "system_tone": 'Ramah, santai gaya Gen-Z yang tetap sopan & jelas (pakai "kak"), singkat dan to-the-point.',

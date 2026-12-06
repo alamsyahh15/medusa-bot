@@ -136,7 +136,7 @@ class LLMClient:
 
         generation_config: dict[str, Any] = {
             "temperature": 0.25,
-            "maxOutputTokens": 450,
+            "maxOutputTokens": 240,
         }
         model_lower = model_name.lower()
         if model_lower.startswith(("gemini-3", "gemini-4")):
@@ -222,7 +222,7 @@ class LLMClient:
             "model": model_name,
             "messages": oa_messages,
             "temperature": 0.25,
-            "max_tokens": 450,
+            "max_tokens": 240,
         }
         if tool_defs:
             payload["tools"] = _to_openai_tools(tool_defs)
