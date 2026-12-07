@@ -48,8 +48,8 @@ def is_within_work_hours(ticket_cfg: dict, now_dt: Optional[datetime] = None) ->
     dt = now_dt or get_local_now(tz_name)
     now_minutes = dt.hour * 60 + dt.minute
 
-    start_min = _parse_hhmm(ticket_cfg.get("work_hours_start", "05:00"), 5, 0)
-    end_min = _parse_hhmm(ticket_cfg.get("work_hours_end", "22:00"), 22, 0)
+    start_min = _parse_hhmm(ticket_cfg.get("work_hours_start", "09:00"), 9, 0)
+    end_min = _parse_hhmm(ticket_cfg.get("work_hours_end", "00:00"), 0, 0)
 
     if start_min == end_min:
         return True
@@ -131,8 +131,8 @@ def should_ai_respond_now(
 
 
 def build_static_fallback_message(reason: str, ticket_cfg: dict) -> str:
-    work_start = ticket_cfg.get("work_hours_start", "05:00")
-    work_end = ticket_cfg.get("work_hours_end", "22:00")
+    work_start = ticket_cfg.get("work_hours_start", "09:00")
+    work_end = ticket_cfg.get("work_hours_end", "00:00")
     if reason == "BUDGET_EXCEEDED":
         return (
             f"Halo kak! Asisten AI lagi nyentuh limit harian nih. "

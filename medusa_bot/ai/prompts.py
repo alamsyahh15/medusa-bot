@@ -21,7 +21,7 @@ def build_static_system_prompt(guild_id: int) -> str:
     """
     ai_cfg = get_ai_global_config()
     ticket_cfg = get_ticket_ai_config(guild_id)
-    work_hours = f"{ticket_cfg.get('work_hours_start', '05:00')}-{ticket_cfg.get('work_hours_end', '22:00')} WIB"
+    work_hours = f"{ticket_cfg.get('work_hours_start', '09:00')}-{ticket_cfg.get('work_hours_end', '00:00')} WIB"
     tone = ai_cfg.get("system_tone") or 'Ramah, santai gaya Gen-Z yang tetap sopan & jelas (pakai "kak"), singkat dan to-the-point.'
     faq = (ai_cfg.get("faq_knowledge_base") or "").strip()
     min_robux = get_calc_min_robux()
@@ -42,6 +42,7 @@ def build_static_system_prompt(guild_id: int) -> str:
         "  2. Jika `method=='gamepass'` & `gamepass_id` kosong: arahkan buat Gamepass seharga `gp_price` Robux (pajak 30% ditanggung Medusa) lalu kirim link/ID; saat dikirim, panggil `update_order_draft(gamepass_input=...)`.",
         "  3. Jika draft lengkap (`missing` kosong) & customer konfirmasi (ya/oke/gas/lanjut/buatkan), segera panggil `confirm_and_create_order`.",
         "  4. Perubahan nominal (Robux/IDR), metode (`group`/`send`/`gamepass`), atau username wajib via `update_order_draft`.",
+        "  5. Special case **Uang Pas**: jika customer bilang uangnya pas / ingin bayar pas sesuai nominal tertentu termasuk biaya admin QRIS (mis. uang pas 45k), WAJIB panggil `update_order_draft(budget_idr=45000, exact_budget=true)` agar sistem menghitung ulang Robux dari `(nominal - biaya admin 0,7%) / rate` (dibulatkan ke atas) dan QRIS terbit pas sesuai nominal tersebut.",
         "- Ticket `support`: untuk semua pertanyaan Limited Item wajib panggil `check_limited_items` (dilarang mengarang stok/harga); jika ingin beli/nego Limited atau kendala transaksi, panggil `escalate_to_human`.",
         "- Hard Guardrails:",
         "  1. Dilarang hitung harga/rate/fee sendiri. Cek stok/rate wajib via `check_stock`.",

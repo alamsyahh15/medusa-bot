@@ -289,6 +289,7 @@ async def process_debounced_customer_message(
     channel_id: int,
     combined_text: str,
     latest_message: Optional[discord.Message] = None,
+    mention_customer: bool = False,
 ) -> None:
     store = get_ticket_store()
     ticket = await store.get_ticket(channel_id)
@@ -318,12 +319,20 @@ async def process_debounced_customer_message(
     draft = await store.get_draft(channel_id)
 
     # Zero-LLM Fast Path: handle pure confirmations / Gamepass links deterministically (0 tokens)
+    customer_id = ticket.get("user_id")
+    mention_prefix = f"<@{customer_id}> " if (mention_customer and customer_id) else ""
+
     fast_reply = await _try_deterministic_fast_path(bot, channel, guild, ticket, draft, combined_text)
     if fast_reply:
         print(f"⚡ [AI CS] fast_path_0_tokens ch={channel_id}")
         await store.update_ticket(channel_id, last_ai_msg_at=now_ts())
-        await channel.send(fast_reply[:1950])
-        await store.append_message(channel_id, role="assistant", content=fast_reply, author_name="MedusaBlox AI CS")
+        out_fast = (
+            f"{mention_prefix}{fast_reply}"
+            if (mention_prefix and f"<@{customer_id}>" not in fast_reply)
+            else fast_reply
+        )
+        await channel.send(out_fast[:1950])
+        await store.append_message(channel_id, role="assistant", content=out_fast, author_name="MedusaBlox AI CS")
         return
 
     recent_messages = await store.get_recent_messages(channel_id, limit=RECENT_CONTEXT_LIMIT)
@@ -387,7 +396,10 @@ async def process_debounced_customer_message(
     except Exception as e:
         print(f"⚠️ [AI CS Agent] Error ch={channel_id}: {e}")
         ticket_cfg = get_ticket_ai_config(guild.id)
-        await channel.send(build_static_fallback_message("API_ERROR", ticket_cfg))
+        fallback_err_msg = build_static_fallback_message("API_ERROR", ticket_cfg)
+        if mention_prefix:
+            fallback_err_msg = f"{mention_prefix}{fallback_err_msg}"
+        await channel.send(fallback_err_msg)
         return
 
     est_cost = estimate_cost_usd(
@@ -415,6 +427,8 @@ async def process_debounced_customer_message(
 
     reply_clean = (final_reply_text or "").strip()
     if reply_clean:
+        if mention_prefix and f"<@{customer_id}>" not in reply_clean:
+            reply_clean = f"{mention_prefix}{reply_clean}"
         await channel.send(reply_clean[:1950])
         await store.append_message(channel_id, role="assistant", content=reply_clean, author_name="MedusaBlox AI CS")
 
@@ -467,6 +481,14 @@ async def run_sla_fallback_sweep(bot) -> None:
             combined = "\n".join(m["content"] for m in recent if m.get("role") == "user")
             if not combined:
                 combined = "Customer membuka ticket dan belum mendapat balasan admin."
-            asyncio.create_task(process_debounced_customer_message(bot, channel_id, combined, None))
+            asyncio.create_task(
+                process_debounced_customer_message(
+                    bot,
+                    channel_id,
+                    combined,
+                    None,
+                    mention_customer=True,
+                )
+            )
         except Exception as e:
             print(f"⚠️ [SLA Fallback Sweep] Error: {e}")

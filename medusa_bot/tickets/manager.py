@@ -32,6 +32,7 @@ from ..helpers import (
     get_group_membership,
     get_message_image_url,
     lookup_roblox_user,
+    make_dynamic_qris,
     parse_robux_amount_input,
     place_external_order,
     sanitize_roblox_username,
@@ -263,6 +264,93 @@ def compute_quote_from_user_input(
         return quote
 
     return compute_deterministic_quote(method, value)
+
+
+def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
+    """
+    Special case 'Uang Pas': customer wants to pay an exact total nominal on QRIS (e.g. Rp 45.000).
+    Formula:
+      1. admin_fee_idr = ceil(target_total_idr * admin_fee_rate)  (default 0.7%)
+      2. net_idr = target_total_idr - admin_fee_idr
+      3. robux_amount = ceil(net_idr * 1000 / unit_rate_per_1k)
+      4. QRIS total = target_total_idr (subtotal = net_idr, admin fee = admin_fee_idr)
+    """
+    if method not in SELF_ORDER_METHODS:
+        return {
+            "ok": False,
+            "error": "INVALID_METHOD",
+            "message": "Metode tidak valid. Pilih: Via Commun / Group Payout, Via Send, atau Gamepass.",
+        }
+
+    target_total = int(target_total_idr or 0)
+    if target_total <= 0:
+        return {
+            "ok": False,
+            "error": "INVALID_BUDGET",
+            "message": "Nominal uang pas harus lebih dari Rp 0 ya kak.",
+        }
+
+    rates = get_calc_rates()
+    min_robux = get_calc_min_robux()
+    unit_rate_per_1k = int(rates.get(method, CALC_RATES.get(method, 0)))
+    if unit_rate_per_1k <= 0:
+        return {
+            "ok": False,
+            "error": "INVALID_RATE",
+            "message": "Rate metode belum dikonfigurasi oleh admin.",
+        }
+
+    fee_rate = get_admin_fee_rate()
+    admin_fee_idr = int(math.ceil(target_total * fee_rate))
+    net_idr = max(0, target_total - admin_fee_idr)
+    robux_amount = int(math.ceil(net_idr * 1000 / unit_rate_per_1k)) if net_idr > 0 else 0
+
+    if robux_amount < min_robux:
+        min_subtotal = int(math.ceil(min_robux * unit_rate_per_1k / 1000))
+        min_idr_needed = int(calculate_qris_total_with_admin_fee(min_subtotal))
+        return {
+            "ok": False,
+            "error": "BELOW_MINIMUM",
+            "message": (
+                f"Uang pas **{format_rupiah(target_total)}** (net {format_rupiah(net_idr)} setelah biaya admin QRIS) "
+                f"baru dapat `{robux_amount} Robux` (minimal **{format_robux_amount(min_robux)} Robux** ≈ "
+                f"**{format_rupiah(min_idr_needed)}** untuk {SELF_ORDER_METHOD_LABELS[method]})."
+            ),
+            "min_robux": min_robux,
+        }
+
+    stock = load_stock_info()
+    stock_key = METHOD_TO_STOCK_KEY.get(method)
+    available_stock = int(stock.get(stock_key, 0)) if stock_key else None
+    stock_warning = None
+    label = SELF_ORDER_METHOD_LABELS.get(method, method)
+    if available_stock is not None and available_stock > 0 and robux_amount > available_stock:
+        stock_warning = (
+            f"Stok tercatat untuk **{label}** saat ini {format_robux_amount(available_stock)} Robux "
+            f"(kurang dari {format_robux_amount(robux_amount)} Robux). Klik Panggil Admin kalau mau cek ketersediaan dulu ya."
+        )
+    elif available_stock is not None and available_stock == 0:
+        stock_warning = f"Stok tercatat untuk **{label}** saat ini 0 — boleh klik Panggil Admin untuk konfirmasi stok ya kak."
+
+    return {
+        "ok": True,
+        "exact_budget": True,
+        "method": method,
+        "method_label": label,
+        "robux_amount": robux_amount,
+        "unit_rate": unit_rate_per_1k,
+        "admin_fee_rate": fee_rate,
+        "subtotal_idr": net_idr,
+        "admin_fee_idr": admin_fee_idr,
+        "total_idr": target_total,
+        "available_stock": available_stock,
+        "stock_warning": stock_warning,
+        "conversion_note": (
+            f"Mode Uang Pas **{format_rupiah(target_total)}** "
+            f"(net {format_rupiah(net_idr)} setelah biaya admin {format_rupiah(admin_fee_idr)}) "
+            f"→ **{format_robux_amount(robux_amount)} Robux**"
+        ),
+    }
 
 
 def compute_gamepass_price_with_tax(net_robux: int) -> int:
@@ -538,7 +626,10 @@ async def issue_qris_for_ticket_draft(
             "message": "QRIS server belum disetup admin nih. Klik Panggil Admin ya kak.",
         }
 
-    dynamic_payload = build_dynamic_qris_payload(static_qris, subtotal_idr)
+    try:
+        dynamic_payload = make_dynamic_qris(static_qris, total_idr)
+    except ValueError:
+        dynamic_payload = build_dynamic_qris_payload(static_qris, subtotal_idr)
     if not dynamic_payload:
         return {
             "ok": False,

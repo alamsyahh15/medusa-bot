@@ -60,12 +60,15 @@ DEFAULT_AI_GLOBAL_CONFIG = {
     "daily_token_budget": 500000,
     "system_tone": 'Ramah, santai gaya Gen-Z yang tetap sopan & jelas (pakai "kak"), singkat dan to-the-point.',
     "faq_knowledge_base": (
-        "MedusaBlox melayani top up Robux (Via Commun / Group Payout, Via Send / Username, Gamepass) dan Limited Item Roblox.\n"
-        "- Jam admin: 05:00-22:00 WIB. Di luar jam admin tetap bisa checkout & QRIS, pengiriman Robux saat admin online.\n"
-        "- Via Commun wajib akun Roblox sudah join group sesuai minimal hari. Jika belum eligible, hanya bisa top up via Username (Via Send).\n"
-        "- Gamepass terkena pajak Roblox 30%.\n"
-        "- Pertanyaan Limited Item: wajib cek via tool check_limited_items (jangan ngarang stok/harga). Untuk beli/nego limited, eskalasi ke admin.\n"
-        "- AI tidak boleh memberi diskon tambahan atau menyatakan transfer sudah lunas tanpa verifikasi admin."
+        "MedusaBlox melayani top up Robux via Instant Group (Via Commun / Group Payout), Gamepass, GIG, dan Send (Via Username), serta Limited Item Roblox.\n"
+        "- Jam operasional admin: 09:00–00:00 WIB. Di luar jam operasional, order tetap bisa diproses draft & QRIS, lalu pengiriman Robux dieksekusi saat admin online.\n"
+        "- Metode Instant Group mengharuskan akun Roblox sudah join group sesuai minimal hari (bisa dicek otomatis via tool eligibility). Jika belum eligible, hanya bisa via Send (Via Username).\n"
+        "- Metode Gamepass dikenakan pajak Roblox 30% (customer buat gamepass sesuai nominal yang diarahkan sistem/admin).\n"
+        "- Pembayaran via QRIS dikenakan biaya admin sesuai konfigurasi sistem (0,7%).\n"
+        "- Special case Uang Pas: jika customer punya uang pas dan ingin bayar pas sesuai nominal (contoh Rp 45.000), gunakan mode exact_budget agar sistem menghitung ulang Robux = ceil((nominal - biaya admin 0,7%) / rate_robux) dan menerbitkan QRIS pas sesuai nominal tersebut (harga bersih sudah dipotong biaya admin 0,7%).\n"
+        "- Pertanyaan Limited Item: wajib cek via tool check_limited_items (dilarang mengarang stok/harga). Untuk beli/nego Limited, eskalasi ke admin.\n"
+        "- AI TIDAK boleh menjanjikan diskon tambahan atau mengonfirmasi status pembayaran lunas tanpa pengecekan admin.\n"
+        "- Jika masuk delay fallback, sistem akan mention customer pembuat ticket agar mendapat notifikasi."
     ),
 }
 
@@ -73,8 +76,8 @@ DEFAULT_TICKET_AI_CONFIG = {
     "enabled": False,
     "mode": "ON_DUTY_FALLBACK",
     "timezone": "Asia/Jakarta",
-    "work_hours_start": "05:00",
-    "work_hours_end": "22:00",
+    "work_hours_start": "09:00",
+    "work_hours_end": "00:00",
     "fallback_delay_seconds": 240,
     "ticket_category_id": None,
     "ticket_panel_channel_id": None,

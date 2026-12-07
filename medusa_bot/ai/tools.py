@@ -11,6 +11,7 @@ from ..tickets.manager import (
     SELF_ORDER_METHODS,
     check_username_commun_eligibility,
     compute_deterministic_quote,
+    compute_exact_budget_quote,
     compute_gamepass_price_with_tax,
     compute_quote_from_user_input,
     confirm_and_create_ticket_order,
@@ -29,7 +30,11 @@ TOOL_DEFINITIONS: list[dict] = [
             "type": "object",
             "properties": {
                 "robux_amount": {"type": "integer", "description": "Jumlah Robux bulat (mis. 500)."},
-                "budget_idr": {"type": "integer", "description": "Budget Rupiah jika user sebut IDR (mis. 50000)."},
+                "budget_idr": {"type": "integer", "description": "Budget Rupiah jika user sebut IDR (mis. 45000)."},
+                "exact_budget": {
+                    "type": "boolean",
+                    "description": "Set true HANYA jika customer bilang uangnya pas / ingin bayar pas sesuai budget_idr termasuk biaya admin QRIS (contoh: uang pas 45k).",
+                },
                 "method": {
                     "type": "string",
                     "description": "group (Via Commun), send (Via Username), atau gamepass.",
@@ -151,9 +156,12 @@ async def execute_tool(
         )
 
         budget_idr = args.get("budget_idr")
+        exact_budget = bool(args.get("exact_budget"))
         new_amount = args.get("robux_amount")
         final_amount = prev_amount
         conversion_note = None
+        exact_quote = None
+        budget_val = 0
 
         if budget_idr is not None:
             try:
@@ -161,11 +169,18 @@ async def execute_tool(
             except (TypeError, ValueError):
                 budget_val = 0
             if budget_val > 0 and final_method in SELF_ORDER_METHODS:
-                quote_idr = compute_quote_from_user_input(final_method, str(budget_val), "idr")
-                if not quote_idr.get("ok"):
-                    return quote_idr
-                final_amount = int(quote_idr["robux_amount"])
-                conversion_note = quote_idr.get("conversion_note")
+                if exact_budget:
+                    exact_quote = compute_exact_budget_quote(final_method, budget_val)
+                    if not exact_quote.get("ok"):
+                        return exact_quote
+                    final_amount = int(exact_quote["robux_amount"])
+                    conversion_note = exact_quote.get("conversion_note")
+                else:
+                    quote_idr = compute_quote_from_user_input(final_method, str(budget_val), "idr")
+                    if not quote_idr.get("ok"):
+                        return quote_idr
+                    final_amount = int(quote_idr["robux_amount"])
+                    conversion_note = quote_idr.get("conversion_note")
         elif new_amount is not None:
             try:
                 parsed_amt = int(new_amount)
@@ -196,17 +211,18 @@ async def execute_tool(
                 updates["eligibility_status"] = "ELIGIBLE" if elig_info.get("eligible") else "NOT_ELIGIBLE"
                 updates["eligibility_note"] = elig_info.get("summary")
 
-        nominal_or_method_changed = (
-            (final_amount is not None and final_amount != prev_amount)
-            or (final_method is not None and final_method != prev_method)
-        )
-
         quote = None
         qris_superseded = False
         if final_amount and final_method in SELF_ORDER_METHODS:
-            quote = compute_deterministic_quote(final_method, int(final_amount))
+            quote = exact_quote if exact_quote is not None else compute_deterministic_quote(final_method, int(final_amount))
             if not quote.get("ok"):
                 return quote
+
+            nominal_or_method_changed = (
+                (final_amount is not None and final_amount != prev_amount)
+                or (final_method is not None and final_method != prev_method)
+                or (quote["total_idr"] != draft.get("total_idr"))
+            )
 
             new_rev = (prev_rev + 1) if (nominal_or_method_changed or prev_rev == 0) else prev_rev
             if nominal_or_method_changed and draft.get("qris_status") == "ACTIVE":
@@ -228,11 +244,16 @@ async def execute_tool(
             await store.update_ticket(channel.id, status="QUOTED")
 
             if final_method == "group" and updates.get("eligibility_status") == "NOT_ELIGIBLE":
-                send_q = compute_deterministic_quote("send", int(final_amount))
+                send_q = (
+                    compute_exact_budget_quote("send", budget_val)
+                    if (exact_budget and budget_val > 0)
+                    else compute_deterministic_quote("send", int(final_amount))
+                )
                 if send_q.get("ok"):
                     fallback_send_quote = {
                         "method": "send",
                         "method_label": SELF_ORDER_METHOD_LABELS["send"],
+                        "robux_amount": send_q["robux_amount"],
                         "subtotal_formatted": format_rupiah(send_q["subtotal_idr"]),
                         "admin_fee_formatted": format_rupiah(send_q["admin_fee_idr"]),
                         "total_formatted": format_rupiah(send_q["total_idr"]),
