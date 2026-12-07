@@ -70,6 +70,7 @@ from .helpers import (
     fetch_user_commission,
     find_member_in_guild,
     format_datetime_gmt7,
+    format_discount_percent,
     format_remaining_time,
     format_roblox_join_date,
     format_rupiah,
@@ -1537,7 +1538,18 @@ def register_slash_commands(bot):
         embed.add_field(name="Username", value=order_data.get("username", username), inline=True)
         embed.add_field(name="Amount", value=f"{order_data.get('amount', parsed_amount)} Robux", inline=True)
         embed.add_field(name="Method", value=order_data.get("method", "-"), inline=True)
-        embed.add_field(name="Total Price", value=format_rupiah(int(order_data.get("total_price", 0))), inline=True)
+        total_price_int = int(order_data.get("total_price", 0) or 0)
+        discount_amount = int(order_data.get("discount_amount", 0) or 0)
+        base_price = int(order_data.get("base_price", 0) or 0)
+        if discount_amount > 0 and base_price > total_price_int:
+            disc_pct_str = format_discount_percent(float(order_data.get("discount_percent") or 0))
+            embed.add_field(
+                name=f"Total Price (Diskon {disc_pct_str}%)",
+                value=f"~~{format_rupiah(base_price)}~~ **{format_rupiah(total_price_int)}** *(Hemat {format_rupiah(discount_amount)})*",
+                inline=True,
+            )
+        else:
+            embed.add_field(name="Total Price", value=format_rupiah(total_price_int), inline=True)
         embed.add_field(name="Status", value=order_data.get("status", "-"), inline=True)
 
         order_url = (order_data.get("order_url") or "").strip().strip("`").strip()
@@ -1654,6 +1666,11 @@ def register_slash_commands(bot):
             "username": order_data.get("username", username),
             "amount": order_data.get("amount", parsed_amount),
             "method": order_data.get("method", "-"),
+            "base_price": int(order_data.get("base_price", 0) or 0),
+            "discount_percent": float(order_data.get("discount_percent", 0) or 0),
+            "discount_amount": int(order_data.get("discount_amount", 0) or 0),
+            "is_custom_rate": bool(order_data.get("is_custom_rate", False)),
+            "rate_note": order_data.get("rate_note"),
             "total_price": int(order_data.get("total_price", 0) or 0),
             "status": order_data.get("status", "-"),
             "order_url": (order_data.get("order_url") or "").strip().strip("`").strip(),

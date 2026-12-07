@@ -35,6 +35,7 @@ from .config import (
     delete_sticky_config,
     get_admin_fee_rate,
     get_autodelete_config,
+    get_bulk_discount_config,
     get_calc_min_robux,
     get_calc_rates,
     get_dm_order_session,
@@ -137,6 +138,91 @@ def calculate_qris_total_with_admin_fee(nominal: Union[int, float]) -> int:
 
 def apply_admin_fee(amount: int) -> int:
     return calculate_qris_total_with_admin_fee(amount)
+
+
+def format_discount_percent(percent: float) -> str:
+    formatted = f"{float(percent):.2f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def calculate_bulk_discounted_subtotal(robux_amount: int, unit_rate_per_1k: int) -> dict:
+    """
+    Deterministic Discord bulk discount pricing matching Laravel DiscordBotConfigService::calculateDiscordOrderPricing.
+    """
+    amt = max(0, int(robux_amount or 0))
+    rate_1k = max(0, int(unit_rate_per_1k or 0))
+    base_subtotal = int(math.ceil(amt * rate_1k / 1000)) if (amt > 0 and rate_1k > 0) else 0
+    cfg = get_bulk_discount_config()
+    enabled = bool(cfg.get("enabled", True))
+    min_robux = int(cfg.get("min_robux", 10000))
+    discount_pct = float(cfg.get("discount_percent", 2.0))
+
+    if enabled and discount_pct > 0 and amt >= min_robux and base_subtotal > 0:
+        discount_idr = int(math.floor(base_subtotal * (discount_pct / 100.0)))
+        subtotal_idr = max(1, base_subtotal - discount_idr)
+        pct_label = format_discount_percent(discount_pct)
+        min_label = f"{min_robux:,}".replace(",", ".")
+        rate_note = f"Discord Bulk Discount {pct_label}% (>={min_label} Robux)"
+        return {
+            "base_subtotal_idr": base_subtotal,
+            "discount_percent": discount_pct,
+            "discount_idr": discount_idr,
+            "subtotal_idr": subtotal_idr,
+            "is_custom_rate": True,
+            "rate_note": rate_note,
+            "min_robux": min_robux,
+        }
+
+    return {
+        "base_subtotal_idr": base_subtotal,
+        "discount_percent": 0.0,
+        "discount_idr": 0,
+        "subtotal_idr": base_subtotal,
+        "is_custom_rate": False,
+        "rate_note": None,
+        "min_robux": min_robux,
+    }
+
+
+def convert_idr_to_robux_with_bulk_discount(
+    budget_idr: int,
+    unit_rate_per_1k: int,
+    round_up: bool = False,
+) -> tuple[int, bool]:
+    """
+    Converts an IDR budget to Robux, automatically accounting for the Discord bulk discount
+    when the resulting Robux crosses the configured threshold.
+    Returns (robux_amount, is_bulk_discounted).
+    """
+    budget = max(0, int(budget_idr or 0))
+    rate_1k = max(0, int(unit_rate_per_1k or 0))
+    if budget <= 0 or rate_1k <= 0:
+        return 0, False
+
+    normal_robux = int(math.ceil(budget * 1000 / rate_1k)) if round_up else int(math.floor(budget * 1000 / rate_1k))
+    cfg = get_bulk_discount_config()
+    enabled = bool(cfg.get("enabled", True))
+    min_robux = int(cfg.get("min_robux", 10000))
+    discount_pct = float(cfg.get("discount_percent", 2.0))
+
+    if enabled and discount_pct > 0:
+        effective_rate_1k = rate_1k * (1.0 - (discount_pct / 100.0))
+        if effective_rate_1k > 0:
+            disc_robux = (
+                int(math.ceil(budget * 1000 / effective_rate_1k))
+                if round_up
+                else int(math.floor(budget * 1000 / effective_rate_1k))
+            )
+            if not round_up:
+                while disc_robux >= min_robux:
+                    check = calculate_bulk_discounted_subtotal(disc_robux, rate_1k)
+                    if check["subtotal_idr"] <= budget:
+                        break
+                    disc_robux -= 1
+            if disc_robux >= min_robux:
+                return disc_robux, True
+
+    return normal_robux, False
 
 
 def build_dynamic_qris_payload(static_payload: str, nominal: Union[int, float]) -> Optional[str]:
@@ -554,38 +640,69 @@ def build_calc_usage_embed() -> discord.Embed:
 def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
     rates = get_calc_rates()
     min_robux = get_calc_min_robux()
+    disc_cfg = get_bulk_discount_config()
+    disc_enabled = bool(disc_cfg.get("enabled")) and float(disc_cfg.get("discount_percent") or 0) > 0
+    disc_min = int(disc_cfg.get("min_robux", 10000))
+    disc_pct = float(disc_cfg.get("discount_percent", 2.0))
+    disc_pct_label = format_discount_percent(disc_pct)
+    disc_min_label = f"{disc_min:,}".replace(",", ".")
 
     if calc_mode == "robux":
         embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x2ECC71)
-        embed.description = f"**{amount:,} Robux -> IDR**".replace(",", ".")
+        is_bulk = disc_enabled and amount >= disc_min
+        desc = f"**{amount:,} Robux -> IDR**".replace(",", ".")
+        if is_bulk:
+            desc += f"\n🎉 **Diskon Bulk Discord {disc_pct_label}% Aktif!** *(≥ {disc_min_label} Robux)*"
+        embed.description = desc
         result_lines = []
         for calc_type in CALC_TYPE_ORDER:
             rate = rates.get(calc_type, CALC_RATES[calc_type])
-            total_idr = math.ceil(amount * rate / 1000)
-            rate_per_robux = math.ceil(rate / 1000)
-            result_lines.append(
-                f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
-                f"> **{format_rupiah(total_idr)}** (`Rp{rate_per_robux}/Robux`)"
-            )
+            pricing = calculate_bulk_discounted_subtotal(amount, rate)
+            total_idr = pricing["subtotal_idr"]
+            if pricing["is_custom_rate"] and pricing["discount_idr"] > 0:
+                eff_rate = round(total_idr / amount, 2) if amount > 0 else 0
+                eff_rate_str = f"{eff_rate:.2f}".rstrip("0").rstrip(".")
+                result_lines.append(
+                    f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
+                    f"> ~~{format_rupiah(pricing['base_subtotal_idr'])}~~ **{format_rupiah(total_idr)}** "
+                    f"(`Rp{eff_rate_str}/Robux` • Hemat {format_rupiah(pricing['discount_idr'])})"
+                )
+            else:
+                rate_per_robux = math.ceil(rate / 1000)
+                result_lines.append(
+                    f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
+                    f"> **{format_rupiah(total_idr)}** (`Rp{rate_per_robux}/Robux`)"
+                )
         embed.add_field(name="Hasil", value="\n\n".join(result_lines), inline=False)
-        embed.set_footer(text="Perhitungan IDR dibulatkan ke atas.")
+        footer_text = "Perhitungan IDR dibulatkan ke atas."
+        if disc_enabled and not is_bulk:
+            footer_text += f" • Promo Discord: beli ≥ {disc_min_label} Robux otomatis diskon {disc_pct_label}%!"
+        embed.set_footer(text=footer_text)
         return embed
 
     embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x3498DB)
     embed.description = f"**{format_rupiah(amount)} -> Robux**"
     result_lines = []
+    any_bulk = False
     for calc_type in CALC_TYPE_ORDER:
         rate = rates.get(calc_type, CALC_RATES[calc_type])
-        total_robux = math.floor(amount * 1000 / rate) if rate > 0 else 0
+        total_robux, is_bulk = convert_idr_to_robux_with_bulk_discount(amount, rate, round_up=False)
+        if is_bulk:
+            any_bulk = True
         suffix = ""
         if total_robux < min_robux:
             suffix = f" • minimum {min_robux}"
+        elif is_bulk:
+            suffix = f" • 🎉 termasuk diskon {disc_pct_label}%"
         result_lines.append(
             f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
             f"> **{total_robux:,} Robux**{suffix}".replace(",", ".")
         )
     embed.add_field(name="Hasil", value="\n\n".join(result_lines), inline=False)
-    embed.set_footer(text="Estimasi Robux dibulatkan ke bawah.")
+    footer_text = "Estimasi Robux dibulatkan ke bawah."
+    if disc_enabled and not any_bulk:
+        footer_text += f" • Promo Discord: ≥ {disc_min_label} Robux otomatis diskon {disc_pct_label}%!"
+    embed.set_footer(text=footer_text)
     return embed
 
 
@@ -2212,7 +2329,17 @@ def build_dm_order_embed(
     embed.add_field(name="Username", value=str(username), inline=True)
     embed.add_field(name="Amount", value=f"{amount} Robux", inline=True)
     embed.add_field(name="Method", value=str(method), inline=True)
-    embed.add_field(name="Total Price", value=format_rupiah(total_price), inline=True)
+    discount_amount = int(order_data.get("discount_amount", 0) or 0)
+    base_price = int(order_data.get("base_price", 0) or 0)
+    if discount_amount > 0 and base_price > total_price:
+        disc_pct_str = format_discount_percent(float(order_data.get("discount_percent") or 0))
+        embed.add_field(
+            name=f"Total Price (Diskon {disc_pct_str}%)",
+            value=f"~~{format_rupiah(base_price)}~~ **{format_rupiah(total_price)}** *(Hemat {format_rupiah(discount_amount)})*",
+            inline=True,
+        )
+    else:
+        embed.add_field(name="Total Price", value=format_rupiah(total_price), inline=True)
 
     if total_price > 0:
         qris_total = calculate_qris_total_with_admin_fee(total_price)

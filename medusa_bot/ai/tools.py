@@ -2,8 +2,8 @@ from typing import Any
 
 import discord
 
-from ..config import get_calc_min_robux, get_calc_rates
-from ..helpers import extract_gamepass_id, format_rupiah, sanitize_roblox_username
+from ..config import get_bulk_discount_config, get_calc_min_robux, get_calc_rates
+from ..helpers import extract_gamepass_id, format_discount_percent, format_rupiah, sanitize_roblox_username
 from ..remote_sync import fetch_in_stock_limited_items
 from ..stock import format_robux_amount, load_stock_info
 from ..tickets.manager import (
@@ -234,6 +234,10 @@ async def execute_tool(
                 {
                     "revision_no": new_rev,
                     "unit_rate": quote["unit_rate"],
+                    "base_subtotal_idr": quote.get("base_subtotal_idr"),
+                    "discount_percent": quote.get("discount_percent"),
+                    "discount_idr": quote.get("discount_idr"),
+                    "rate_note": quote.get("rate_note"),
                     "subtotal_idr": quote["subtotal_idr"],
                     "admin_fee_idr": quote["admin_fee_idr"],
                     "total_idr": quote["total_idr"],
@@ -288,6 +292,17 @@ async def execute_tool(
                 "method_label": SELF_ORDER_METHOD_LABELS.get(updated_draft.get("method"), updated_draft.get("method")),
                 "robux_amount": updated_draft.get("robux_amount"),
                 "gamepass_id": updated_draft.get("gamepass_id"),
+                "base_subtotal_formatted": (
+                    format_rupiah(int(updated_draft["base_subtotal_idr"]))
+                    if updated_draft.get("discount_idr") and updated_draft.get("base_subtotal_idr")
+                    else None
+                ),
+                "discount_percent": updated_draft.get("discount_percent") if updated_draft.get("discount_idr") else 0,
+                "discount_formatted": (
+                    format_rupiah(int(updated_draft["discount_idr"]))
+                    if updated_draft.get("discount_idr")
+                    else None
+                ),
                 "subtotal_formatted": format_rupiah(int(updated_draft["subtotal_idr"])) if updated_draft.get("subtotal_idr") else None,
                 "admin_fee_formatted": format_rupiah(int(updated_draft["admin_fee_idr"])) if updated_draft.get("admin_fee_idr") else None,
                 "total_formatted": format_rupiah(int(updated_draft["total_idr"])) if updated_draft.get("total_idr") else None,
@@ -321,9 +336,21 @@ async def execute_tool(
         stock = load_stock_info()
         rates = get_calc_rates()
         min_robux = get_calc_min_robux()
+        disc = get_bulk_discount_config()
         return {
             "ok": True,
             "min_robux": min_robux,
+            "bulk_discount": {
+                "enabled": bool(disc.get("enabled")),
+                "min_robux": int(disc.get("min_robux", 10000)),
+                "discount_percent": float(disc.get("discount_percent", 0)),
+                "summary": (
+                    f"Promo khusus Discord: pembelian >= {format_robux_amount(int(disc.get('min_robux', 10000)))} Robux "
+                    f"otomatis dapat diskon {format_discount_percent(float(disc.get('discount_percent', 0)))}%."
+                    if disc.get("enabled") and float(disc.get("discount_percent") or 0) > 0
+                    else "Diskon bulk sedang tidak aktif."
+                ),
+            },
             "stock": {
                 "via_commun_group": format_robux_amount(int(stock.get("group_payout", 0))),
                 "via_send_username": format_robux_amount(int(stock.get("via_username", 0))),

@@ -22,9 +22,12 @@ from ..config import (
 from ..helpers import (
     build_dynamic_qris_payload,
     build_roblox_group_share_url,
+    calculate_bulk_discounted_subtotal,
     calculate_qris_admin_fee,
     calculate_qris_total_with_admin_fee,
+    convert_idr_to_robux_with_bulk_discount,
     format_datetime_gmt7,
+    format_discount_percent,
     format_remaining_time,
     format_rupiah,
     generate_qris_image,
@@ -182,7 +185,11 @@ def compute_deterministic_quote(method: str, robux_amount: int) -> dict:
             "message": "Rate metode belum dikonfigurasi oleh admin.",
         }
 
-    subtotal_idr = int(math.ceil(robux_amount * unit_rate_per_1k / 1000))
+    pricing = calculate_bulk_discounted_subtotal(int(robux_amount), unit_rate_per_1k)
+    base_subtotal_idr = int(pricing["base_subtotal_idr"])
+    discount_percent = float(pricing["discount_percent"])
+    discount_idr = int(pricing["discount_idr"])
+    subtotal_idr = int(pricing["subtotal_idr"])
     admin_fee_idr = int(calculate_qris_admin_fee(subtotal_idr))
     total_idr = int(calculate_qris_total_with_admin_fee(subtotal_idr))
 
@@ -206,6 +213,11 @@ def compute_deterministic_quote(method: str, robux_amount: int) -> dict:
         "robux_amount": int(robux_amount),
         "unit_rate": unit_rate_per_1k,
         "admin_fee_rate": get_admin_fee_rate(),
+        "base_subtotal_idr": base_subtotal_idr,
+        "discount_percent": discount_percent,
+        "discount_idr": discount_idr,
+        "is_custom_rate": bool(pricing["is_custom_rate"]),
+        "rate_note": pricing["rate_note"],
         "subtotal_idr": subtotal_idr,
         "admin_fee_idr": admin_fee_idr,
         "total_idr": total_idr,
@@ -245,7 +257,7 @@ def compute_quote_from_user_input(
     if unit == "idr":
         if unit_rate_per_1k <= 0:
             return {"ok": False, "message": "Rate metode belum dikonfigurasi."}
-        robux_amount = int(math.floor(value * 1000 / unit_rate_per_1k))
+        robux_amount, is_bulk = convert_idr_to_robux_with_bulk_discount(value, unit_rate_per_1k, round_up=False)
         if robux_amount < min_robux:
             min_idr_needed = int(math.ceil(min_robux * unit_rate_per_1k / 1000))
             return {
@@ -258,8 +270,13 @@ def compute_quote_from_user_input(
             }
         quote = compute_deterministic_quote(method, robux_amount)
         if quote.get("ok"):
+            bulk_suffix = (
+                f" *(termasuk Diskon Bulk {format_discount_percent(quote['discount_percent'])}%)*"
+                if is_bulk and quote.get("discount_idr")
+                else ""
+            )
             quote["conversion_note"] = (
-                f"Konversi otomatis dari budget **{format_rupiah(value)}** → **{format_robux_amount(robux_amount)} Robux**"
+                f"Konversi otomatis dari budget **{format_rupiah(value)}** → **{format_robux_amount(robux_amount)} Robux**{bulk_suffix}"
             )
         return quote
 
@@ -303,7 +320,18 @@ def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
     fee_rate = get_admin_fee_rate()
     admin_fee_idr = int(math.ceil(target_total * fee_rate))
     net_idr = max(0, target_total - admin_fee_idr)
-    robux_amount = int(math.ceil(net_idr * 1000 / unit_rate_per_1k)) if net_idr > 0 else 0
+    robux_amount, _is_bulk = (
+        convert_idr_to_robux_with_bulk_discount(net_idr, unit_rate_per_1k, round_up=True)
+        if net_idr > 0
+        else (0, False)
+    )
+    pricing = calculate_bulk_discounted_subtotal(robux_amount, unit_rate_per_1k) if robux_amount > 0 else {
+        "base_subtotal_idr": net_idr,
+        "discount_percent": 0.0,
+        "discount_idr": 0,
+        "is_custom_rate": False,
+        "rate_note": None,
+    }
 
     if robux_amount < min_robux:
         min_subtotal = int(math.ceil(min_robux * unit_rate_per_1k / 1000))
@@ -340,6 +368,11 @@ def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
         "robux_amount": robux_amount,
         "unit_rate": unit_rate_per_1k,
         "admin_fee_rate": fee_rate,
+        "base_subtotal_idr": int(pricing["base_subtotal_idr"]),
+        "discount_percent": float(pricing["discount_percent"]),
+        "discount_idr": int(pricing["discount_idr"]),
+        "is_custom_rate": bool(pricing["is_custom_rate"]),
+        "rate_note": pricing["rate_note"],
         "subtotal_idr": net_idr,
         "admin_fee_idr": admin_fee_idr,
         "total_idr": target_total,
@@ -513,6 +546,30 @@ def is_staff_member(member: discord.abc.User, guild: Optional[discord.Guild]) ->
     return any(r.id in role_ids for r in member.roles)
 
 
+def format_price_breakdown_lines(
+    subtotal_idr: int,
+    admin_fee_idr: int,
+    total_idr: int,
+    base_subtotal_idr: Optional[int] = None,
+    discount_percent: Optional[float] = None,
+    discount_idr: Optional[int] = None,
+    total_label: str = "Total Bayar",
+) -> str:
+    disc_amt = int(discount_idr or 0)
+    base_sub = int(base_subtotal_idr or 0)
+    lines: list[str] = []
+    if disc_amt > 0 and base_sub > int(subtotal_idr or 0):
+        pct_str = format_discount_percent(float(discount_percent or 0))
+        lines.append(f"Harga Normal: ~~{format_rupiah(base_sub)}~~")
+        lines.append(f"🎉 Diskon Bulk Discord ({pct_str}%): **-{format_rupiah(disc_amt)}**")
+        lines.append(f"Subtotal Setelah Diskon: {format_rupiah(int(subtotal_idr or 0))}")
+    else:
+        lines.append(f"Subtotal: {format_rupiah(int(subtotal_idr or 0))}")
+    lines.append(f"Biaya Admin QRIS: {format_rupiah(int(admin_fee_idr or 0))}")
+    lines.append(f"**{total_label}: {format_rupiah(int(total_idr or 0))}**")
+    return "\n".join(lines)
+
+
 def build_draft_summary_embed(
     ticket: dict,
     draft: Optional[dict],
@@ -563,10 +620,14 @@ def build_draft_summary_embed(
     if total_idr:
         embed.add_field(
             name="Rincian Harga",
-            value=(
-                f"Subtotal: {format_rupiah(int(subtotal_idr or 0))}\n"
-                f"Biaya Admin QRIS: {format_rupiah(int(admin_fee_idr or 0))}\n"
-                f"**Total Bayar: {format_rupiah(int(total_idr))}**"
+            value=format_price_breakdown_lines(
+                subtotal_idr=int(subtotal_idr or 0),
+                admin_fee_idr=int(admin_fee_idr or 0),
+                total_idr=int(total_idr),
+                base_subtotal_idr=draft.get("base_subtotal_idr"),
+                discount_percent=draft.get("discount_percent"),
+                discount_idr=draft.get("discount_idr"),
+                total_label="Total Bayar",
             ),
             inline=False,
         )
@@ -658,6 +719,15 @@ async def issue_qris_for_ticket_draft(
         gp_id = draft["gamepass_id"]
         gp_price = compute_gamepass_price_with_tax(int(draft.get("robux_amount") or 0))
         gp_line = f"Gamepass: [`{gp_id}`](https://www.roblox.com/game-pass/{gp_id}) *(Set harga {format_robux_amount(gp_price)} Robux)*\n"
+    price_block = format_price_breakdown_lines(
+        subtotal_idr=subtotal_idr,
+        admin_fee_idr=int(draft.get("admin_fee_idr") or 0),
+        total_idr=total_idr,
+        base_subtotal_idr=draft.get("base_subtotal_idr"),
+        discount_percent=draft.get("discount_percent"),
+        discount_idr=draft.get("discount_idr"),
+        total_label="Total Transfer",
+    )
     embed = discord.Embed(
         title=f"💳 QRIS Pembayaran — Revisi #{rev_no}",
         description=(
@@ -665,9 +735,7 @@ async def issue_qris_for_ticket_draft(
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
             f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
             f"{gp_line}\n"
-            f"Subtotal: {format_rupiah(subtotal_idr)}\n"
-            f"Biaya Admin QRIS: {format_rupiah(int(draft.get('admin_fee_idr') or 0))}\n"
-            f"**Total Transfer: {format_rupiah(total_idr)}**\n\n"
+            f"{price_block}\n\n"
             "Udah beres transfer? Langsung klik **📸 Upload Bukti Bayar** di bawah ya kak! 🔥\n"
             "*Berubah pikiran sebelum transfer? Klik **✏️ Ubah Nominal** aja, QRIS ini bakal otomatis kebatalin.*"
         ),
@@ -741,6 +809,10 @@ async def confirm_and_create_ticket_order(
             channel.id,
             revision_no=max(1, int(draft.get("revision_no") or 1)),
             unit_rate=quote["unit_rate"],
+            base_subtotal_idr=quote["base_subtotal_idr"],
+            discount_percent=quote["discount_percent"],
+            discount_idr=quote["discount_idr"],
+            rate_note=quote["rate_note"],
             subtotal_idr=quote["subtotal_idr"],
             admin_fee_idr=quote["admin_fee_idr"],
             total_idr=quote["total_idr"],
@@ -896,6 +968,10 @@ async def create_ticket_channel(
         draft_updates.update(
             {
                 "unit_rate": quote["unit_rate"],
+                "base_subtotal_idr": quote["base_subtotal_idr"],
+                "discount_percent": quote["discount_percent"],
+                "discount_idr": quote["discount_idr"],
+                "rate_note": quote["rate_note"],
                 "subtotal_idr": quote["subtotal_idr"],
                 "admin_fee_idr": quote["admin_fee_idr"],
                 "total_idr": quote["total_idr"],
@@ -956,10 +1032,14 @@ async def create_ticket_channel(
         if send_quote.get("ok"):
             fallback_embed.add_field(
                 name="Estimasi Harga Via Username (Via Send)",
-                value=(
-                    f"Subtotal: {format_rupiah(send_quote['subtotal_idr'])}\n"
-                    f"Biaya Admin QRIS: {format_rupiah(send_quote['admin_fee_idr'])}\n"
-                    f"**Total Bayar: {format_rupiah(send_quote['total_idr'])}**"
+                value=format_price_breakdown_lines(
+                    subtotal_idr=send_quote["subtotal_idr"],
+                    admin_fee_idr=send_quote["admin_fee_idr"],
+                    total_idr=send_quote["total_idr"],
+                    base_subtotal_idr=send_quote.get("base_subtotal_idr"),
+                    discount_percent=send_quote.get("discount_percent"),
+                    discount_idr=send_quote.get("discount_idr"),
+                    total_label="Total Bayar",
                 ),
                 inline=False,
             )
@@ -1199,6 +1279,7 @@ async def handle_proof_upload_from_url(
                 username=str(existing_draft["roblox_username"]),
                 amount=int(existing_draft["robux_amount"]),
                 method=str(existing_draft.get("method") or "group"),
+                gamepass_id=existing_draft.get("gamepass_id") if existing_draft.get("method") == "gamepass" else None,
             )
             if isinstance(order_resp, dict) and order_resp.get("success") and isinstance(order_resp.get("data"), dict):
                 order_number = str(order_resp["data"].get("order_number") or "").strip() or None

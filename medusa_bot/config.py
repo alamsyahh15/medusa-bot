@@ -111,6 +111,11 @@ CALC_RATES = {
     "gig": 115000,
     "send": 152000,
 }
+DEFAULT_BULK_DISCOUNT_CONFIG = {
+    "enabled": True,
+    "min_robux": 10000,
+    "discount_percent": 2.0,
+}
 CALC_MIN_ROBUX = 125
 CALC_TYPE_ORDER = ["group", "gamepass", "gig", "send"]
 CALC_TYPE_LABELS = {
@@ -133,6 +138,7 @@ _REMOTE_GLOBAL_STATE: dict = {
     "admin_fee_rate": ADMIN_FEE_RATE,
     "calc_min_robux": CALC_MIN_ROBUX,
     "calc_rates": dict(CALC_RATES),
+    "bulk_discount_config": dict(DEFAULT_BULK_DISCOUNT_CONFIG),
     "primary_guild_id": MEDUSABLOX_GUILD_ID,
     "discord_invite_url": MEDUSABLOX_DISCORD_INVITE_URL,
     "community_groups": [],
@@ -183,6 +189,26 @@ def get_calc_rates() -> dict:
 
 def get_calc_min_robux() -> int:
     return int(_REMOTE_GLOBAL_STATE.get("calc_min_robux", CALC_MIN_ROBUX))
+
+
+def get_bulk_discount_config() -> dict:
+    raw = _REMOTE_GLOBAL_STATE.get("bulk_discount_config")
+    merged = dict(DEFAULT_BULK_DISCOUNT_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    try:
+        min_robux = max(1, min(10_000_000, int(merged.get("min_robux", 10000))))
+    except (TypeError, ValueError):
+        min_robux = 10000
+    try:
+        discount_percent = round(max(0.0, min(50.0, float(merged.get("discount_percent", 2.0)))), 2)
+    except (TypeError, ValueError):
+        discount_percent = 2.0
+    return {
+        "enabled": bool(merged.get("enabled", True)),
+        "min_robux": min_robux,
+        "discount_percent": discount_percent,
+    }
 
 
 def get_primary_guild_id() -> int:
@@ -355,6 +381,10 @@ def apply_remote_config_payload(payload: dict) -> Optional[dict]:
                 CALC_RATES.clear()
                 CALC_RATES.update(merged_rates)
                 _REMOTE_GLOBAL_STATE["calc_rates"] = dict(merged_rates)
+            if isinstance(g.get("bulk_discount_config"), dict):
+                merged_disc = dict(DEFAULT_BULK_DISCOUNT_CONFIG)
+                merged_disc.update(g["bulk_discount_config"])
+                _REMOTE_GLOBAL_STATE["bulk_discount_config"] = merged_disc
             if g.get("primary_guild_id"):
                 try:
                     MEDUSABLOX_GUILD_ID = int(g["primary_guild_id"])

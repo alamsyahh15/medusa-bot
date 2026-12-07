@@ -29,6 +29,7 @@ from .manager import (
     create_support_ticket_channel,
     create_ticket_channel,
     escalate_ticket,
+    format_price_breakdown_lines,
     handle_proof_upload_from_url,
     is_staff_member,
     normalize_order_method,
@@ -480,6 +481,10 @@ async def _handle_switch_to_send_and_confirm(interaction: discord.Interaction) -
         revision_no=new_rev,
         method="send",
         unit_rate=send_quote["unit_rate"],
+        base_subtotal_idr=send_quote["base_subtotal_idr"],
+        discount_percent=send_quote["discount_percent"],
+        discount_idr=send_quote["discount_idr"],
+        rate_note=send_quote["rate_note"],
         subtotal_idr=send_quote["subtotal_idr"],
         admin_fee_idr=send_quote["admin_fee_idr"],
         total_idr=send_quote["total_idr"],
@@ -766,6 +771,10 @@ async def handle_ticket_modal_submit(
         robux_amount=parsed_robux,
         gamepass_id=(parsed_gamepass_id or draft.get("gamepass_id")) if norm_method == "gamepass" else None,
         unit_rate=quote["unit_rate"],
+        base_subtotal_idr=quote["base_subtotal_idr"],
+        discount_percent=quote["discount_percent"],
+        discount_idr=quote["discount_idr"],
+        rate_note=quote["rate_note"],
         subtotal_idr=quote["subtotal_idr"],
         admin_fee_idr=quote["admin_fee_idr"],
         total_idr=quote["total_idr"],
@@ -790,10 +799,14 @@ async def handle_ticket_modal_submit(
         if send_quote.get("ok"):
             fallback_embed.add_field(
                 name="Estimasi Harga Via Username (Via Send)",
-                value=(
-                    f"Subtotal: {format_rupiah(send_quote['subtotal_idr'])}\n"
-                    f"Biaya Admin QRIS: {format_rupiah(send_quote['admin_fee_idr'])}\n"
-                    f"**Total Bayar: {format_rupiah(send_quote['total_idr'])}**"
+                value=format_price_breakdown_lines(
+                    subtotal_idr=send_quote["subtotal_idr"],
+                    admin_fee_idr=send_quote["admin_fee_idr"],
+                    total_idr=send_quote["total_idr"],
+                    base_subtotal_idr=send_quote.get("base_subtotal_idr"),
+                    discount_percent=send_quote.get("discount_percent"),
+                    discount_idr=send_quote.get("discount_idr"),
+                    total_label="Total Bayar",
                 ),
                 inline=False,
             )

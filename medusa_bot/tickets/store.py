@@ -91,6 +91,10 @@ class TicketStore:
                         method TEXT,
                         robux_amount INTEGER,
                         unit_rate INTEGER,
+                        base_subtotal_idr INTEGER,
+                        discount_percent REAL,
+                        discount_idr INTEGER,
+                        rate_note TEXT,
                         subtotal_idr INTEGER,
                         admin_fee_idr INTEGER,
                         total_idr INTEGER,
@@ -173,6 +177,14 @@ class TicketStore:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN eligibility_status TEXT")
                 if "eligibility_note" not in existing_cols:
                     conn.execute("ALTER TABLE ticket_order_drafts ADD COLUMN eligibility_note TEXT")
+                for col_name, col_def in (
+                    ("base_subtotal_idr", "INTEGER"),
+                    ("discount_percent", "REAL"),
+                    ("discount_idr", "INTEGER"),
+                    ("rate_note", "TEXT"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE ticket_order_drafts ADD COLUMN {col_name} {col_def}")
                 conn.commit()
                 self._initialized = True
             finally:
@@ -344,6 +356,10 @@ class TicketStore:
             "method",
             "robux_amount",
             "unit_rate",
+            "base_subtotal_idr",
+            "discount_percent",
+            "discount_idr",
+            "rate_note",
             "subtotal_idr",
             "admin_fee_idr",
             "total_idr",
