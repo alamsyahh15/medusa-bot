@@ -84,7 +84,7 @@ def register_lifecycle(bot):
 
         if not ticket_auto_close_loop.is_running():
             ticket_auto_close_loop.start()
-            print("✅ Ticket auto-close & auto-rating 6 jam dimulai (interval 60s)")
+            print("✅ Ticket auto-close & auto-rating 1 jam dimulai (interval 60s)")
 
         for guild in bot.guilds:
             cfg = get_autodelete_config(guild.id)

@@ -1163,32 +1163,46 @@ async def handle_proof_upload_from_url(
     )
 
     role_mentions = " ".join(r.mention for r in get_ticket_support_roles(channel.guild))
+    method = draft.get("method")
+    method_label = SELF_ORDER_METHOD_LABELS.get(method, method or "-")
+    robux = draft.get("robux_amount")
+    robux_text = f"{format_robux_amount(int(robux))} Robux" if robux else "-"
+    total_idr = draft.get("total_idr")
+    total_text = format_rupiah(int(total_idr)) if total_idr else "-"
+    roblox_username = draft.get("roblox_username") or "-"
+
+    if order_number:
+        order_val = f"[`{order_number}`]({order_url})" if order_url else f"`{order_number}`"
+    else:
+        order_val = "`-`"
+
+    desc_lines = [
+        f"• **Order:** {order_val} | **Roblox:** `{roblox_username}`",
+        f"• **Item:** **{robux_text}** ({method_label}) — **{total_text}**",
+    ]
+    if method == "gamepass" and draft.get("gamepass_id"):
+        gp_id = draft["gamepass_id"]
+        desc_lines.append(f"• **Gamepass:** [`{gp_id}`](https://www.roblox.com/game-pass/{gp_id})")
+    desc_lines.append(f"• **Bukti:** [Lihat Lampiran]({image_url})")
+
     if web_paid_synced:
-        embed_title = f"✅ Bukti TF Tersimpan — Order `{order_number}` PAID"
+        embed_title = f"✅ Bukti TF Tersimpan — `{order_number}` PAID"
         embed_color = 0x2ECC71
-        note_text = (
-            f"Bukti pembayaran udah tersimpan di sistem MedusaBlox & status order **`{order_number}`** "
-            "otomatis berubah jadi **`PAID`**! 🎉\n"
-            "Order kamu udah dikunci — tim admin bakal langsung proses kirim Robux-nya ya kak!"
-        )
+        desc_lines.append("\nOrder otomatis **PAID** & dikunci — admin segera proses pesanan kamu!")
     else:
         embed_title = "⚠️ Bukti TF Masuk — Perlu Cek Sync Web"
         embed_color = 0xF59E0B
-        note_text = (
-            f"Bukti pembayaran diterima di Discord, tapi gagal sync otomatis ke web: `{sync_error}`.\n"
-            "Tim admin/support bakal bantu verifikasi manual ya kak!"
-        )
+        desc_lines.append(f"\nGagal sync ke web (`{sync_error}`) — admin akan verifikasi manual.")
 
     from .views import TicketProofAdminView
 
-    summary_embed = build_draft_summary_embed(
-        updated_ticket or ticket,
-        draft,
+    summary_embed = discord.Embed(
         title=embed_title,
+        description="\n".join(desc_lines),
         color=embed_color,
-        extra_note=note_text,
+        timestamp=datetime.now(timezone.utc),
     )
-    summary_embed.set_image(url=image_url)
+    summary_embed.set_thumbnail(url=image_url)
     await channel.send(
         content=f"Mantap kak {author.mention}! Bukti pembayaran udah diterima. {role_mentions}".strip(),
         embed=summary_embed,
@@ -1202,7 +1216,7 @@ async def handle_proof_upload_from_url(
     return False, f"Bukti masuk ke ticket Discord, tapi sync ke web gagal: {sync_error}"
 
 
-AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 6 * 3600  # 6 hours
+AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 1 * 3600  # 1 hour
 
 METHOD_TO_RATING_PRODUCT = {
     "group": "Robux Payout",
@@ -1219,7 +1233,7 @@ async def complete_ticket_order(
     """
     Admin-only action triggered by '✅ Selesai Pesanan':
     1. Sends Success Invoice + Rating Form (RatingRequestView) to BOTH customer DM and ticket channel.
-    2. Schedules ticket auto-close in 6 hours; if customer hasn't rated by then, auto-submits
+    2. Schedules ticket auto-close in 1 hour; if customer hasn't rated by then, auto-submits
        5 stars with comment 'Terima Kasih Admin!!'.
     """
     store = get_ticket_store()
@@ -1279,7 +1293,8 @@ async def complete_ticket_order(
     invoice_embed.add_field(name="Total Bayar", value=f"💵 **{formatted_price}**", inline=True)
     invoice_embed.add_field(name="Admin Handler", value=admin_user.mention, inline=True)
     invoice_embed.add_field(name="Waktu Selesai", value=format_datetime_gmt7(completed_dt), inline=True)
-    invoice_embed.set_footer(text=f"MedusaBlox • Ticket otomatis ditutup pada <t:{auto_close_ts}:t> (6 jam)")
+    auto_close_dt = datetime.fromtimestamp(auto_close_ts, tz=timezone.utc)
+    invoice_embed.set_footer(text=f"MedusaBlox • Ticket otomatis ditutup dalam 1 jam ({format_datetime_gmt7(auto_close_dt)})")
 
     # 2. Rating Form Embed (exact format of medusa_bot/rating.py)
     rating_embed = discord.Embed(
@@ -1288,7 +1303,7 @@ async def complete_ticket_order(
             f"Halo <@{customer_id}>! Terima kasih telah berbelanja di **{guild.name}**.\n"
             "Silakan pilih **rating bintang (1 sampai 5)** pada menu dropdown di bawah "
             "dan tuliskan ulasan/testimoni kamu.\n\n"
-            f"⏳ *Ticket ini akan otomatis ditutup <t:{auto_close_ts}:R> (6 jam). "
+            f"⏳ *Ticket ini akan otomatis ditutup <t:{auto_close_ts}:R> (1 jam). "
             "Jika belum sempat mengisi rating hingga waktu tersebut, sistem otomatis mengirimkan rating ⭐⭐⭐⭐⭐.*"
         ),
         color=0x2B2D31,
@@ -1364,23 +1379,23 @@ async def complete_ticket_order(
         rating_admin_id=str(admin_user.id),
         rating_ticket_message_id=str(ticket_msg.id),
         rating_dm_message_id=str(dm_msg.id) if dm_msg else None,
-        escalated_reason=f"Pesanan selesai oleh {admin_user} (auto-close 6 jam)",
+        escalated_reason=f"Pesanan selesai oleh {admin_user} (auto-close 1 jam)",
     )
     await store.append_message(
         channel.id,
         "admin",
-        f"[Pesanan Selesai] Invoice #{rating_order_id} ({web_order_number}) & rating dikirim. Auto-close dalam 6 jam.",
+        f"[Pesanan Selesai] Invoice #{rating_order_id} ({web_order_number}) & rating dikirim. Auto-close dalam 1 jam.",
         author_name=str(admin_user),
     )
 
     await _sync_ticket_summary_to_web(bot, updated_ticket or ticket, draft, closed=False)
-    return True, f"Pesanan selesai!{web_done_note} Invoice & form rating {dm_status_note} Ticket auto-close dalam 6 jam."
+    return True, f"Pesanan selesai!{web_done_note} Invoice & form rating {dm_status_note} Ticket auto-close dalam 1 jam."
 
 
 async def run_ticket_auto_close_sweep(bot) -> None:
     """
     Runs every 60 seconds:
-    - Finds COMPLETED tickets whose 6-hour auto_close_at has passed.
+    - Finds COMPLETED tickets whose 1-hour auto_close_at has passed.
     - If customer hasn't submitted a rating yet, automatically posts a 5-star rating
       with comment 'Terima Kasih Admin!!' to the rating log channel(s).
     - Automatically closes the ticket channel & archives transcript.
@@ -1396,7 +1411,7 @@ async def run_ticket_auto_close_sweep(bot) -> None:
         channel_id = int(ticket["channel_id"])
         guild_id = int(ticket["guild_id"])
         try:
-            # 1. Auto 5-star rating if customer didn't respond within 6 hours
+            # 1. Auto 5-star rating if customer didn't respond within 1 hour
             if int(ticket.get("rating_submitted") or 0) == 0:
                 draft = await store.get_draft(channel_id) or {}
                 guild = bot.get_guild(guild_id)
@@ -1482,7 +1497,7 @@ async def run_ticket_auto_close_sweep(bot) -> None:
                     bot=bot,
                     channel=channel,
                     closed_by=bot.user,
-                    reason="Auto-close otomatis 6 jam setelah pesanan selesai",
+                    reason="Auto-close otomatis 1 jam setelah pesanan selesai",
                 )
             else:
                 await store.update_ticket(channel_id, status="CLOSED", closed_at=now_ts())
