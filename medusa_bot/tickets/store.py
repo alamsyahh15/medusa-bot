@@ -100,6 +100,7 @@ class TicketStore:
                         total_idr INTEGER,
                         qris_message_id TEXT,
                         qris_status TEXT NOT NULL DEFAULT 'NONE',
+                        payment_method TEXT,
                         order_number TEXT,
                         order_url TEXT,
                         gamepass_id TEXT,
@@ -182,6 +183,7 @@ class TicketStore:
                     ("discount_percent", "REAL"),
                     ("discount_idr", "INTEGER"),
                     ("rate_note", "TEXT"),
+                    ("payment_method", "TEXT"),
                 ):
                     if col_name not in existing_cols:
                         conn.execute(f"ALTER TABLE ticket_order_drafts ADD COLUMN {col_name} {col_def}")
@@ -365,6 +367,7 @@ class TicketStore:
             "total_idr",
             "qris_message_id",
             "qris_status",
+            "payment_method",
             "order_number",
             "order_url",
             "gamepass_id",

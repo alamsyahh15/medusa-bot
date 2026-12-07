@@ -24,11 +24,14 @@ from .slash_commands import register_slash_commands
 from .tickets.store import get_ticket_store
 from .tickets.views import (
     SupportTicketControlView,
+    TicketBankPaymentActionView,
     TicketControlView,
     TicketEligibilityFallbackView,
     TicketPanelView,
+    TicketPaymentMethodChoiceView,
     TicketProofAdminView,
     TicketQrisActionView,
+    TicketQrisWithBankActionView,
     TicketRevisionActionView,
 )
 
@@ -59,7 +62,10 @@ class QRISBot(commands.Bot):
         self.add_view(TicketEligibilityFallbackView())
         self.add_view(SupportTicketControlView())
         self.add_view(TicketRevisionActionView())
+        self.add_view(TicketPaymentMethodChoiceView())
         self.add_view(TicketQrisActionView())
+        self.add_view(TicketQrisWithBankActionView())
+        self.add_view(TicketBankPaymentActionView())
         self.add_view(TicketProofAdminView())
         should_sync, remaining_seconds = should_sync_slash_commands()
         if not should_sync:

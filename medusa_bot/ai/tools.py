@@ -48,8 +48,18 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         "name": "confirm_and_create_order",
-        "description": "Konfirmasi draft lengkap, buat order resmi, dan kirim QRIS dinamis ke channel.",
-        "parameters": {"type": "object", "properties": {}, "required": []},
+        "description": "Konfirmasi draft lengkap, buat order resmi, dan kirim instruksi pembayaran (QRIS atau Transfer Bank khusus transaksi > Rp 1.000.000).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "payment_method": {
+                    "type": "string",
+                    "description": "Opsional: 'qris' atau 'bank' (Transfer Bank BCA/BRI/SeaBank khusus > Rp 1.000.000). Kosongkan jika customer belum memilih.",
+                    "enum": ["qris", "bank"],
+                },
+            },
+            "required": [],
+        },
     },
     {
         "name": "check_stock",
@@ -330,7 +340,12 @@ async def execute_tool(
                 ),
                 "fallback_send_total": format_rupiah(send_q["total_idr"]) if send_q and send_q.get("ok") else None,
             }
-        return await confirm_and_create_ticket_order(bot, channel, channel.guild)
+        return await confirm_and_create_ticket_order(
+            bot,
+            channel,
+            channel.guild,
+            payment_method=args.get("payment_method"),
+        )
 
     if name == "check_stock":
         stock = load_stock_info()

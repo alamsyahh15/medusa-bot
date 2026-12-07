@@ -8,6 +8,7 @@ from typing import Optional
 import discord
 
 from ..config import (
+    ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR,
     CALC_RATES,
     delete_rating_session,
     get_admin_fee_rate,
@@ -26,6 +27,7 @@ from ..helpers import (
     calculate_qris_admin_fee,
     calculate_qris_total_with_admin_fee,
     convert_idr_to_robux_with_bulk_discount,
+    format_bank_transfer_accounts_block,
     format_datetime_gmt7,
     format_discount_percent,
     format_remaining_time,
@@ -34,6 +36,7 @@ from ..helpers import (
     get_configured_roblox_groups,
     get_group_membership,
     get_message_image_url,
+    is_bank_transfer_eligible,
     lookup_roblox_user,
     make_dynamic_qris,
     parse_robux_amount_input,
@@ -318,7 +321,11 @@ def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
         }
 
     fee_rate = get_admin_fee_rate()
-    admin_fee_idr = int(math.ceil(target_total * fee_rate))
+    admin_fee_idr = (
+        0
+        if target_total >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR
+        else int(math.ceil(target_total * fee_rate))
+    )
     net_idr = max(0, target_total - admin_fee_idr)
     robux_amount, _is_bulk = (
         convert_idr_to_robux_with_bulk_discount(net_idr, unit_rate_per_1k, round_up=True)
@@ -565,7 +572,11 @@ def format_price_breakdown_lines(
         lines.append(f"Subtotal Setelah Diskon: {format_rupiah(int(subtotal_idr or 0))}")
     else:
         lines.append(f"Subtotal: {format_rupiah(int(subtotal_idr or 0))}")
-    lines.append(f"Biaya Admin QRIS: {format_rupiah(int(admin_fee_idr or 0))}")
+    fee_int = int(admin_fee_idr or 0)
+    if fee_int == 0 and int(subtotal_idr or 0) >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR:
+        lines.append("Biaya Admin QRIS: **Rp 0** *(Bebas biaya admin ≥ Rp 1.000.000)*")
+    else:
+        lines.append(f"Biaya Admin QRIS: {format_rupiah(fee_int)}")
     lines.append(f"**{total_label}: {format_rupiah(int(total_idr or 0))}**")
     return "\n".join(lines)
 
@@ -618,17 +629,23 @@ def build_draft_summary_embed(
             inline=False,
         )
     if total_idr:
+        price_val = format_price_breakdown_lines(
+            subtotal_idr=int(subtotal_idr or 0),
+            admin_fee_idr=int(admin_fee_idr or 0),
+            total_idr=int(total_idr),
+            base_subtotal_idr=draft.get("base_subtotal_idr"),
+            discount_percent=draft.get("discount_percent"),
+            discount_idr=draft.get("discount_idr"),
+            total_label="Total Bayar (QRIS)",
+        )
+        if is_bank_transfer_eligible(int(subtotal_idr or 0)):
+            price_val += (
+                f"\n🏦 *Transaksi ≥ Rp 1.000.000 **bebas biaya admin QRIS** & bisa bayar via **Transfer Bank (BCA / BRI / SeaBank)**: "
+                f"**{format_rupiah(int(subtotal_idr or 0))}**!*"
+            )
         embed.add_field(
             name="Rincian Harga",
-            value=format_price_breakdown_lines(
-                subtotal_idr=int(subtotal_idr or 0),
-                admin_fee_idr=int(admin_fee_idr or 0),
-                total_idr=int(total_idr),
-                base_subtotal_idr=draft.get("base_subtotal_idr"),
-                discount_percent=draft.get("discount_percent"),
-                discount_idr=draft.get("discount_idr"),
-                total_label="Total Bayar",
-            ),
+            value=price_val,
             inline=False,
         )
     if draft.get("payment_proof_url"):
@@ -644,11 +661,11 @@ async def supersede_previous_qris_message(channel: discord.TextChannel, draft: d
         return
     try:
         old_msg = await channel.fetch_message(int(prev_msg_id))
-        notice = f"⚠️ **[QRIS LAMA DIBATALKAN — Diganti Revisi #{new_rev}]** Jangan scan QR yang ini ya kak!"
+        notice = f"⚠️ **[PEMBAYARAN LAMA DIBATALKAN — Diganti Revisi #{new_rev}]** Jangan transfer pakai instruksi ini ya kak!"
         old_embed = old_msg.embeds[0] if old_msg.embeds else None
         if old_embed:
             old_embed.color = discord.Color.red()
-            old_embed.title = f"❌ [BATAL] {old_embed.title or 'QRIS Pembayaran'}"
+            old_embed.title = f"❌ [BATAL] {old_embed.title or 'Instruksi Pembayaran'}"
             await old_msg.edit(content=notice, embed=old_embed, view=None)
         else:
             await old_msg.edit(content=notice, view=None)
@@ -745,18 +762,25 @@ async def issue_qris_for_ticket_draft(
     embed.set_image(url=f"attachment://{filename}")
     embed.set_footer(text=f"Merchant: {merchant_name} • Revisi #{rev_no}" + (f" • {order_number}" if order_number else ""))
 
-    from .views import TicketQrisActionView
+    from .views import TicketQrisActionView, TicketQrisWithBankActionView
 
-    sent_msg = await channel.send(embed=embed, file=file, view=TicketQrisActionView())
+    qris_view = (
+        TicketQrisWithBankActionView()
+        if is_bank_transfer_eligible(subtotal_idr)
+        else TicketQrisActionView()
+    )
+    sent_msg = await channel.send(embed=embed, file=file, view=qris_view)
     store = get_ticket_store()
     updated_draft = await store.upsert_draft(
         channel.id,
         qris_message_id=str(sent_msg.id),
         qris_status="ACTIVE",
+        payment_method="qris",
     )
     await store.update_ticket(channel.id, status="AWAITING_PAYMENT")
     return {
         "ok": True,
+        "payment_method": "qris",
         "revision_no": rev_no,
         "total_idr": total_idr,
         "order_number": order_number,
@@ -765,10 +789,153 @@ async def issue_qris_for_ticket_draft(
     }
 
 
+async def issue_bank_transfer_for_ticket_draft(
+    channel: discord.TextChannel,
+    guild: discord.Guild,
+    draft: dict,
+) -> dict:
+    if draft.get("is_locked"):
+        return {
+            "ok": False,
+            "error": "ORDER_LOCKED_AFTER_PAYMENT",
+            "message": "Order udah dikunci soalnya bukti pembayaran udah masuk ya kak.",
+        }
+
+    subtotal_idr = int(draft.get("subtotal_idr") or 0)
+    if subtotal_idr <= 0:
+        return {
+            "ok": False,
+            "error": "INCOMPLETE_DRAFT",
+            "message": "Nominal order belum lengkap. Klik Ubah Order dulu ya kak.",
+        }
+
+    if not is_bank_transfer_eligible(subtotal_idr):
+        return {
+            "ok": False,
+            "error": "BANK_TRANSFER_BELOW_MINIMUM",
+            "message": "Pembayaran Transfer Bank hanya tersedia untuk transaksi minimal **Rp 1.000.000** ya kak. Gunakan QRIS untuk transaksi ini.",
+        }
+
+    rev_no = max(1, int(draft.get("revision_no") or 1))
+    await supersede_previous_qris_message(channel, draft, rev_no)
+
+    method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
+    order_number = draft.get("order_number")
+    order_line = f"Order Number: `{order_number}`\n" if order_number else ""
+    gp_line = ""
+    if draft.get("method") == "gamepass" and draft.get("gamepass_id"):
+        gp_id = draft["gamepass_id"]
+        gp_price = compute_gamepass_price_with_tax(int(draft.get("robux_amount") or 0))
+        gp_line = f"Gamepass: [`{gp_id}`](https://www.roblox.com/game-pass/{gp_id}) *(Set harga {format_robux_amount(gp_price)} Robux)*\n"
+
+    disc_amt = int(draft.get("discount_idr") or 0)
+    base_sub = int(draft.get("base_subtotal_idr") or 0)
+    price_lines: list[str] = []
+    if disc_amt > 0 and base_sub > subtotal_idr:
+        pct_str = format_discount_percent(float(draft.get("discount_percent") or 0))
+        price_lines.append(f"Harga Normal: ~~{format_rupiah(base_sub)}~~")
+        price_lines.append(f"🎉 Diskon Bulk Discord ({pct_str}%): **-{format_rupiah(disc_amt)}**")
+    price_lines.append("Biaya Admin: **Rp 0** *(Bebas biaya admin QRIS)*")
+    price_lines.append(f"**Total Transfer: {format_rupiah(subtotal_idr)}**")
+
+    embed = discord.Embed(
+        title=f"🏦 Transfer Bank — Revisi #{rev_no}",
+        description=(
+            f"{order_line}"
+            f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
+            f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
+            f"{gp_line}\n"
+            + "\n".join(price_lines)
+            + "\n\n**Rekening Tujuan:**\n"
+            + format_bank_transfer_accounts_block()
+            + "\n\nUdah beres transfer? Langsung klik **📸 Upload Bukti Bayar** di bawah ya kak! 🔥\n"
+            "*Mau ganti ke QRIS atau ubah nominal sebelum transfer? Pakai tombol di bawah ya.*"
+        ),
+        color=0x0EA5E9,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_footer(
+        text=f"Transfer Bank (BCA / BRI / SeaBank) • Revisi #{rev_no}" + (f" • {order_number}" if order_number else "")
+    )
+
+    from .views import TicketBankPaymentActionView
+
+    sent_msg = await channel.send(embed=embed, view=TicketBankPaymentActionView())
+    store = get_ticket_store()
+    updated_draft = await store.upsert_draft(
+        channel.id,
+        qris_message_id=str(sent_msg.id),
+        qris_status="ACTIVE",
+        payment_method="bank",
+    )
+    await store.update_ticket(channel.id, status="AWAITING_PAYMENT")
+    return {
+        "ok": True,
+        "payment_method": "bank",
+        "revision_no": rev_no,
+        "total_idr": subtotal_idr,
+        "order_number": order_number,
+        "qris_message_id": str(sent_msg.id),
+        "draft": updated_draft,
+    }
+
+
+async def send_payment_method_choice_for_ticket_draft(
+    channel: discord.TextChannel,
+    draft: dict,
+) -> dict:
+    rev_no = max(1, int(draft.get("revision_no") or 1))
+    subtotal_idr = int(draft.get("subtotal_idr") or 0)
+    total_qris_idr = int(draft.get("total_idr") or 0)
+    admin_fee_idr = int(draft.get("admin_fee_idr") or 0)
+    order_number = draft.get("order_number")
+    order_line = f"Order Number: `{order_number}`\n" if order_number else ""
+    method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
+
+    qris_fee_note = (
+        "*(Bebas biaya admin ≥ Rp 1.000.000!)*"
+        if admin_fee_idr == 0
+        else f"*(termasuk biaya admin {format_rupiah(admin_fee_idr)})*"
+    )
+    embed = discord.Embed(
+        title=f"💳 Pilih Metode Pembayaran — Revisi #{rev_no}",
+        description=(
+            f"{order_line}"
+            f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`) • "
+            f"Roblox: `{draft.get('roblox_username') or '-'}`\n\n"
+            "Karena transaksi kamu **≥ Rp 1.000.000**, biaya admin 0,7% **GRATIS (Rp 0)** dan kamu bisa pilih salah satu metode pembayaran:\n"
+            f"1. **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Bebas biaya admin)*\n"
+            f"2. **💳 QRIS Dinamis** — **{format_rupiah(total_qris_idr)}** {qris_fee_note}\n\n"
+            "Klik tombol pilihan kamu di bawah ya kak! 👇"
+        ),
+        color=0x2ECC71,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    from .views import TicketPaymentMethodChoiceView
+
+    await channel.send(embed=embed, view=TicketPaymentMethodChoiceView())
+    return {
+        "ok": True,
+        "awaiting_payment_method": True,
+        "revision_no": rev_no,
+        "subtotal_idr": subtotal_idr,
+        "total_idr": total_qris_idr,
+        "order_number": order_number,
+        "message": (
+            f"Order `{order_number}` siap! Karena transaksi > Rp 1.000.000, silakan pilih **🏦 Transfer Bank ({format_rupiah(subtotal_idr)})** "
+            f"atau **💳 QRIS ({format_rupiah(total_qris_idr)})** di bawah."
+            if order_number
+            else f"Transaksi > Rp 1.000.000! Pilih **🏦 Transfer Bank ({format_rupiah(subtotal_idr)})** atau **💳 QRIS ({format_rupiah(total_qris_idr)})** di bawah."
+        ),
+    }
+
+
 async def confirm_and_create_ticket_order(
     bot,
     channel: discord.TextChannel,
     guild: discord.Guild,
+    payment_method: Optional[str] = None,
 ) -> dict:
     store = get_ticket_store()
     draft = await store.get_draft(channel.id) or {}
@@ -847,12 +1014,45 @@ async def confirm_and_create_ticket_order(
         except Exception as e:
             order_warning = f"Order web sementara gagal dihubungi ({e}), tapi QRIS tetap terbit ya kak."
 
+    subtotal_idr = int(draft.get("subtotal_idr") or 0)
+    bank_eligible = is_bank_transfer_eligible(subtotal_idr)
+    norm_pay = str(payment_method or "").strip().lower() or None
+    if norm_pay in ("transfer", "transfer_bank", "bank_transfer", "bca", "bri", "seabank"):
+        norm_pay = "bank"
+
+    if norm_pay == "bank":
+        pay_res = await issue_bank_transfer_for_ticket_draft(channel, guild, draft)
+        if not pay_res.get("ok"):
+            return pay_res
+        return {
+            "ok": True,
+            "payment_method": "bank",
+            "order_number": order_number,
+            "order_url": order_url,
+            "order_warning": order_warning,
+            "revision_no": pay_res["revision_no"],
+            "total_idr": pay_res["total_idr"],
+            "message": (
+                f"Gas! Order `{order_number}` & instruksi **Transfer Bank** Revisi #{pay_res['revision_no']} "
+                f"({format_rupiah(int(pay_res['total_idr']))}) udah siap di bawah."
+                if order_number
+                else f"Gas! Instruksi **Transfer Bank** Revisi #{pay_res['revision_no']} ({format_rupiah(int(pay_res['total_idr']))}) udah siap di bawah."
+            ),
+        }
+
+    if norm_pay is None and bank_eligible:
+        choice_res = await send_payment_method_choice_for_ticket_draft(channel, draft)
+        choice_res["order_url"] = order_url
+        choice_res["order_warning"] = order_warning
+        return choice_res
+
     qris_res = await issue_qris_for_ticket_draft(channel, guild, draft)
     if not qris_res.get("ok"):
         return qris_res
 
     return {
         "ok": True,
+        "payment_method": "qris",
         "order_number": order_number,
         "order_url": order_url,
         "order_warning": order_warning,
@@ -1339,8 +1539,14 @@ async def handle_proof_upload_from_url(
     method_label = SELF_ORDER_METHOD_LABELS.get(method, method or "-")
     robux = draft.get("robux_amount")
     robux_text = f"{format_robux_amount(int(robux))} Robux" if robux else "-"
-    total_idr = draft.get("total_idr")
-    total_text = format_rupiah(int(total_idr)) if total_idr else "-"
+    pay_method = str(draft.get("payment_method") or "qris").lower()
+    if pay_method == "bank" and draft.get("subtotal_idr"):
+        paid_nominal = int(draft["subtotal_idr"])
+        pay_label = "Transfer Bank"
+    else:
+        paid_nominal = int(draft.get("total_idr") or 0)
+        pay_label = "QRIS"
+    total_text = format_rupiah(paid_nominal) if paid_nominal else "-"
     roblox_username = draft.get("roblox_username") or "-"
 
     if order_number:
@@ -1350,7 +1556,7 @@ async def handle_proof_upload_from_url(
 
     desc_lines = [
         f"• **Order:** {order_val} | **Roblox:** `{roblox_username}`",
-        f"• **Item:** **{robux_text}** ({method_label}) — **{total_text}**",
+        f"• **Item:** **{robux_text}** ({method_label}) — **{total_text}** *({pay_label})*",
     ]
     if method == "gamepass" and draft.get("gamepass_id"):
         gp_id = draft["gamepass_id"]

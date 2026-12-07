@@ -69,6 +69,7 @@ from .helpers import (
     fetch_leaderboard_data,
     fetch_user_commission,
     find_member_in_guild,
+    format_bank_transfer_accounts_block,
     format_datetime_gmt7,
     format_discount_percent,
     format_remaining_time,
@@ -86,6 +87,7 @@ from .helpers import (
     get_pending_dm_payment_upload,
     get_roblox_group_names,
     get_roblox_user_avatar_url,
+    is_bank_transfer_eligible,
     log_debug,
     lookup_roblox_user,
     make_dynamic_qris,
@@ -1562,6 +1564,15 @@ def register_slash_commands(bot):
 
         guild_config = get_guild_config(interaction.guild.id) if interaction.guild else None
         total_price = int(order_data.get("total_price", 0) or 0)
+        if is_bank_transfer_eligible(total_price):
+            embed.add_field(
+                name="🏦 Alternatif Transfer Bank (≥ Rp 1.000.000)",
+                value=(
+                    f"Total Transfer: **{format_rupiah(total_price)}** *(Bebas biaya admin)*\n"
+                    f"{format_bank_transfer_accounts_block()}"
+                ),
+                inline=False,
+            )
         has_order_qris = bool(guild_config and guild_config.get("static_qris"))
         if has_order_qris and total_price > 0:
             merchant_name = (
@@ -1641,11 +1652,13 @@ def register_slash_commands(bot):
         order_data.setdefault("message", order_response.get("message", "External order placed successfully."))
 
         has_foreigner = bool(guild_config.get("foreigner_static_qris"))
+        allow_bank = is_bank_transfer_eligible(int(order_data.get("total_price", 0) or 0))
         dm_embed = build_dm_order_embed(order_data, selected_region=None, has_qris_image=False)
         dm_view = build_dm_order_view(
             has_foreigner=has_foreigner,
             selected_region=None,
             show_upload_button=False,
+            allow_bank_transfer=allow_bank,
         )
 
         try:
@@ -2803,6 +2816,46 @@ def register_slash_commands(bot):
                     session_meta = extract_dm_order_metadata_from_message(interaction.message)
                     guild_id = session_meta.get("guild_id")
                     guild_config = get_guild_config(int(guild_id)) if guild_id else None
+                    total_price = int(session_meta.get("total_price", 0) or 0)
+                    allow_bank = is_bank_transfer_eligible(total_price)
+
+                    if selected_region == "bank_transfer":
+                        if not allow_bank:
+                            await interaction.response.send_message(
+                                "❌ Transfer Bank hanya tersedia untuk transaksi minimal **Rp 1.000.000**.",
+                                ephemeral=True,
+                            )
+                            return
+
+                        await interaction.response.defer()
+                        session_meta["selected_region"] = "bank_transfer"
+                        if interaction.message:
+                            session_meta["dm_message_id"] = interaction.message.id
+                            session_meta["dm_channel_id"] = interaction.message.channel.id
+                            save_dm_order_session(interaction.message.id, session_meta)
+
+                        has_foreigner = bool(guild_config and guild_config.get("foreigner_static_qris"))
+                        payment_uploaded = bool(session_meta.get("payment_uploaded", False))
+                        updated_embed = build_dm_order_embed(
+                            session_meta,
+                            selected_region="bank_transfer",
+                            has_qris_image=False,
+                            payment_uploaded=payment_uploaded,
+                        )
+                        updated_view = build_dm_order_view(
+                            has_foreigner=has_foreigner,
+                            selected_region="bank_transfer",
+                            show_upload_button=True,
+                            payment_uploaded=payment_uploaded,
+                            allow_bank_transfer=True,
+                        )
+                        await interaction.edit_original_response(
+                            embed=updated_embed,
+                            attachments=[],
+                            view=updated_view,
+                        )
+                        return
+
                     if not guild_config or not guild_config.get("static_qris"):
                         await interaction.response.send_message(
                             "❌ Konfigurasi QRIS server tidak ditemukan.",
@@ -2821,7 +2874,6 @@ def register_slash_commands(bot):
                     else:
                         target_payload = guild_config.get("static_qris")
 
-                    total_price = int(session_meta.get("total_price", 0) or 0)
                     if total_price <= 0:
                         await interaction.response.send_message(
                             "❌ Nominal total harga order tidak valid untuk generate QRIS.",
@@ -2871,6 +2923,7 @@ def register_slash_commands(bot):
                         selected_region=selected_region,
                         show_upload_button=True,
                         payment_uploaded=payment_uploaded,
+                        allow_bank_transfer=allow_bank,
                     )
                     await interaction.edit_original_response(
                         embed=updated_embed,

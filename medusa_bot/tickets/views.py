@@ -400,7 +400,10 @@ async def open_ticket_proof_modal(bot, interaction: discord.Interaction) -> bool
         return False
 
 
-async def _handle_confirm_order_action(interaction: discord.Interaction) -> None:
+async def _handle_confirm_order_action(
+    interaction: discord.Interaction,
+    payment_method: Optional[str] = None,
+) -> None:
     if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
         return
     store = get_ticket_store()
@@ -426,7 +429,12 @@ async def _handle_confirm_order_action(interaction: discord.Interaction) -> None
         return
 
     await interaction.response.defer(ephemeral=True, thinking=True)
-    res = await confirm_and_create_ticket_order(interaction.client, interaction.channel, interaction.guild)
+    res = await confirm_and_create_ticket_order(
+        interaction.client,
+        interaction.channel,
+        interaction.guild,
+        payment_method=payment_method,
+    )
     if not res.get("ok"):
         await interaction.followup.send(f"❌ {res.get('message', 'Gagal membuat order.')}", ephemeral=True)
         return
@@ -1127,6 +1135,144 @@ class TicketQrisActionView(discord.ui.View):
         custom_id="medusa:ticket:qris_call_admin",
     )
     async def qris_call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_call_admin_action(interaction)
+
+
+class TicketPaymentMethodChoiceView(discord.ui.View):
+    """
+    Displayed for orders > Rp 1.000.000 so customers can choose between
+    Bank Transfer (BCA/BRI/SeaBank, 0 QRIS fee) or QRIS.
+    """
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Transfer Bank (BCA/BRI/SeaBank)",
+        emoji="🏦",
+        style=discord.ButtonStyle.success,
+        custom_id="medusa:ticket:pay_choose_bank",
+    )
+    async def choose_bank_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_confirm_order_action(interaction, payment_method="bank")
+
+    @discord.ui.button(
+        label="Bayar via QRIS",
+        emoji="💳",
+        style=discord.ButtonStyle.primary,
+        custom_id="medusa:ticket:pay_choose_qris",
+    )
+    async def choose_qris_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_confirm_order_action(interaction, payment_method="qris")
+
+    @discord.ui.button(
+        label="Ubah Nominal",
+        emoji="✏️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:pay_choice_revise",
+    )
+    async def choice_revise_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_revise_order_button(interaction)
+
+
+class TicketQrisWithBankActionView(discord.ui.View):
+    """
+    Attached to QRIS embeds when order subtotal > Rp 1.000.000 so customer can
+    switch to Bank Transfer anytime before uploading proof.
+    """
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Upload Bukti Bayar",
+        emoji="📸",
+        style=discord.ButtonStyle.success,
+        custom_id="medusa:ticket:qris_bank_upload_proof",
+    )
+    async def qris_bank_upload_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        opened = await open_ticket_proof_modal(interaction.client, interaction)
+        if not opened:
+            await interaction.response.send_message(
+                "📸 Langsung kirim screenshot bukti TF di channel ticket ini ya kak!",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(
+        label="Ganti ke Transfer Bank",
+        emoji="🏦",
+        style=discord.ButtonStyle.primary,
+        custom_id="medusa:ticket:qris_switch_bank",
+    )
+    async def qris_switch_bank_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_confirm_order_action(interaction, payment_method="bank")
+
+    @discord.ui.button(
+        label="Ubah Nominal",
+        emoji="✏️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:qris_bank_revise",
+    )
+    async def qris_bank_revise_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_revise_order_button(interaction)
+
+    @discord.ui.button(
+        label="Panggil Admin",
+        emoji="🙋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:qris_bank_call_admin",
+    )
+    async def qris_bank_call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_call_admin_action(interaction)
+
+
+class TicketBankPaymentActionView(discord.ui.View):
+    """
+    Attached to Bank Transfer embeds (> Rp 1.000.000).
+    """
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Upload Bukti Bayar",
+        emoji="📸",
+        style=discord.ButtonStyle.success,
+        custom_id="medusa:ticket:bank_upload_proof",
+    )
+    async def bank_upload_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        opened = await open_ticket_proof_modal(interaction.client, interaction)
+        if not opened:
+            await interaction.response.send_message(
+                "📸 Langsung kirim screenshot bukti transfer bank di channel ticket ini ya kak!",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(
+        label="Ganti ke QRIS",
+        emoji="💳",
+        style=discord.ButtonStyle.primary,
+        custom_id="medusa:ticket:bank_switch_qris",
+    )
+    async def bank_switch_qris_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_confirm_order_action(interaction, payment_method="qris")
+
+    @discord.ui.button(
+        label="Ubah Nominal",
+        emoji="✏️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:bank_revise_order",
+    )
+    async def bank_revise_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await _handle_revise_order_button(interaction)
+
+    @discord.ui.button(
+        label="Panggil Admin",
+        emoji="🙋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:bank_call_admin",
+    )
+    async def bank_call_admin_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
         await _handle_call_admin_action(interaction)
 
 

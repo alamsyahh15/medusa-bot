@@ -15,7 +15,11 @@ from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFont
 
 from .config import (
+    ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR,
     ADMIN_FEE_RATE,
+    BANK_TRANSFER_ACCOUNT_HOLDER,
+    BANK_TRANSFER_ACCOUNTS,
+    BANK_TRANSFER_MIN_AMOUNT_IDR,
     CALC_MIN_ROBUX,
     CALC_RATES,
     CALC_TYPE_ICONS,
@@ -121,7 +125,7 @@ def calculate_qris_admin_fee(nominal: Union[int, float]) -> int:
         base_amount = max(0, round(float(nominal or 0)))
     except (ValueError, TypeError):
         base_amount = 0
-    if not base_amount:
+    if not base_amount or base_amount >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR:
         return 0
     return math.ceil(base_amount * get_admin_fee_rate())
 
@@ -138,6 +142,22 @@ def calculate_qris_total_with_admin_fee(nominal: Union[int, float]) -> int:
 
 def apply_admin_fee(amount: int) -> int:
     return calculate_qris_total_with_admin_fee(amount)
+
+
+def is_bank_transfer_eligible(amount_idr: Union[int, float]) -> bool:
+    try:
+        return int(round(float(amount_idr or 0))) >= BANK_TRANSFER_MIN_AMOUNT_IDR
+    except (TypeError, ValueError):
+        return False
+
+
+def format_bank_transfer_accounts_block() -> str:
+    lines = [
+        f"• **{acc['bank']}:** `{acc['account_number']}`"
+        for acc in BANK_TRANSFER_ACCOUNTS
+    ]
+    lines.append(f"• **A.n.:** `{BANK_TRANSFER_ACCOUNT_HOLDER}`")
+    return "\n".join(lines)
 
 
 def format_discount_percent(percent: float) -> str:
@@ -2309,15 +2329,26 @@ def build_dm_order_embed(
 
     if payment_uploaded:
         desc = "✅ **Bukti pembayaran telah berhasil diupload!** Terima kasih atas pesanan kamu."
+    elif selected_region == "bank_transfer":
+        desc = (
+            "Silakan transfer sesuai **Total Transfer** ke salah satu rekening bank di bawah *(bebas biaya admin QRIS)*, "
+            "lalu klik tombol **Upload Bukti Pembayaran** di bawah untuk mengunggah screenshot bukti transfer."
+        )
     elif selected_region:
         desc = (
             "Silakan scan kode **QRIS** di bawah untuk menyelesaikan pembayaran, "
             "lalu klik tombol **Upload Bukti Pembayaran** di bawah untuk mengunggah screenshot bukti transfer."
         )
     else:
+        bank_hint = (
+            " atau **Transfer Bank (BCA/BRI/SeaBank)** *(bebas biaya admin QRIS)*"
+            if is_bank_transfer_eligible(total_price)
+            else ""
+        )
         desc = (
             f"{order_data.get('message', 'External order placed successfully.')}\n\n"
-            "Silakan pilih **Region Pembayaran QRIS** (**Indonesia** / **Luar Negeri**) pada dropdown di bawah untuk menampilkan kode QRIS."
+            f"Silakan pilih **Metode / Region Pembayaran** (**Indonesia** / **Luar Negeri**{bank_hint}) "
+            "pada dropdown di bawah."
         )
 
     embed = discord.Embed(
@@ -2342,14 +2373,33 @@ def build_dm_order_embed(
         embed.add_field(name="Total Price", value=format_rupiah(total_price), inline=True)
 
     if total_price > 0:
-        qris_total = calculate_qris_total_with_admin_fee(total_price)
-        embed.add_field(name="QRIS Total", value=format_rupiah(qris_total), inline=True)
+        if selected_region == "bank_transfer":
+            embed.add_field(
+                name="Total Transfer (Bank)",
+                value=f"**{format_rupiah(total_price)}** *(Biaya Admin Rp 0)*",
+                inline=True,
+            )
+        else:
+            qris_total = calculate_qris_total_with_admin_fee(total_price)
+            embed.add_field(name="QRIS Total", value=format_rupiah(qris_total), inline=True)
 
     if selected_region:
-        region_label = "🌐 Luar Negeri" if selected_region == "luar_negeri" else "🇮🇩 Indonesia"
-        embed.add_field(name="Region QRIS", value=region_label, inline=True)
+        if selected_region == "bank_transfer":
+            region_label = "🏦 Transfer Bank"
+        elif selected_region == "luar_negeri":
+            region_label = "🌐 Luar Negeri"
+        else:
+            region_label = "🇮🇩 Indonesia"
+        embed.add_field(name="Metode Bayar", value=region_label, inline=True)
 
     embed.add_field(name="Status", value=str(status), inline=True)
+
+    if selected_region == "bank_transfer":
+        embed.add_field(
+            name="🏦 Rekening Tujuan Transfer Bank",
+            value=format_bank_transfer_accounts_block(),
+            inline=False,
+        )
 
     if order_url:
         embed.add_field(name="Order URL", value=f"[Klik untuk buka order]({order_url})", inline=False)
@@ -2375,6 +2425,7 @@ def build_dm_order_view(
     selected_region: Optional[str] = None,
     show_upload_button: bool = False,
     payment_uploaded: bool = False,
+    allow_bank_transfer: bool = False,
 ) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
 
@@ -2394,9 +2445,19 @@ def build_dm_order_view(
             default=(selected_region == "luar_negeri"),
         ),
     ]
+    if allow_bank_transfer:
+        options.append(
+            discord.SelectOption(
+                label="Transfer Bank (BCA / BRI / SeaBank)",
+                value="bank_transfer",
+                emoji="🏦",
+                description="Khusus transaksi ≥ Rp 1.000.000 (Bebas biaya admin)",
+                default=(selected_region == "bank_transfer"),
+            )
+        )
     select = discord.ui.Select(
         custom_id=DM_ORDER_QRIS_SELECT_ID,
-        placeholder="Pilih region pembayaran QRIS...",
+        placeholder="Pilih metode / region pembayaran...",
         min_values=1,
         max_values=1,
         options=options,
@@ -2619,6 +2680,7 @@ async def process_dm_order_payment_upload(
                     selected_region=session_meta.get("selected_region"),
                     show_upload_button=True,
                     payment_uploaded=True,
+                    allow_bank_transfer=is_bank_transfer_eligible(int(session_meta.get("total_price", 0) or 0)),
                 )
                 await orig_msg.edit(view=updated_view)
         except Exception as e:

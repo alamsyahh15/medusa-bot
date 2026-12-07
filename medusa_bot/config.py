@@ -116,6 +116,14 @@ DEFAULT_BULK_DISCOUNT_CONFIG = {
     "min_robux": 10000,
     "discount_percent": 2.0,
 }
+ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR = 1_000_000
+BANK_TRANSFER_MIN_AMOUNT_IDR = 1_000_000
+BANK_TRANSFER_ACCOUNT_HOLDER = "Muhamad Alamsyah"
+BANK_TRANSFER_ACCOUNTS = [
+    {"bank": "BCA", "account_number": "8990567582"},
+    {"bank": "BRI", "account_number": "413401047822533"},
+    {"bank": "SeaBank", "account_number": "901668523540"},
+]
 CALC_MIN_ROBUX = 125
 CALC_TYPE_ORDER = ["group", "gamepass", "gig", "send"]
 CALC_TYPE_LABELS = {
