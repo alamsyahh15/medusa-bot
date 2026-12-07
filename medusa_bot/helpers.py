@@ -15,7 +15,6 @@ from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFont
 
 from .config import (
-    ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR,
     ADMIN_FEE_RATE,
     BANK_TRANSFER_ACCOUNT_HOLDER,
     BANK_TRANSFER_ACCOUNTS,
@@ -125,7 +124,7 @@ def calculate_qris_admin_fee(nominal: Union[int, float]) -> int:
         base_amount = max(0, round(float(nominal or 0)))
     except (ValueError, TypeError):
         base_amount = 0
-    if not base_amount or base_amount >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR:
+    if not base_amount:
         return 0
     return math.ceil(base_amount * get_admin_fee_rate())
 

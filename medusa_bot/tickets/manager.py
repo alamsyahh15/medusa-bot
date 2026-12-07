@@ -8,7 +8,6 @@ from typing import Optional
 import discord
 
 from ..config import (
-    ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR,
     CALC_RATES,
     delete_rating_session,
     get_admin_fee_rate,
@@ -321,11 +320,7 @@ def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
         }
 
     fee_rate = get_admin_fee_rate()
-    admin_fee_idr = (
-        0
-        if target_total >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR
-        else int(math.ceil(target_total * fee_rate))
-    )
+    admin_fee_idr = int(math.ceil(target_total * fee_rate))
     net_idr = max(0, target_total - admin_fee_idr)
     robux_amount, _is_bulk = (
         convert_idr_to_robux_with_bulk_discount(net_idr, unit_rate_per_1k, round_up=True)
@@ -572,11 +567,7 @@ def format_price_breakdown_lines(
         lines.append(f"Subtotal Setelah Diskon: {format_rupiah(int(subtotal_idr or 0))}")
     else:
         lines.append(f"Subtotal: {format_rupiah(int(subtotal_idr or 0))}")
-    fee_int = int(admin_fee_idr or 0)
-    if fee_int == 0 and int(subtotal_idr or 0) >= ADMIN_FEE_EXEMPT_MIN_AMOUNT_IDR:
-        lines.append("Biaya Admin QRIS: **Rp 0** *(Bebas biaya admin ≥ Rp 1.000.000)*")
-    else:
-        lines.append(f"Biaya Admin QRIS: {format_rupiah(fee_int)}")
+    lines.append(f"Biaya Admin QRIS: {format_rupiah(int(admin_fee_idr or 0))}")
     lines.append(f"**{total_label}: {format_rupiah(int(total_idr or 0))}**")
     return "\n".join(lines)
 
@@ -640,8 +631,8 @@ def build_draft_summary_embed(
         )
         if is_bank_transfer_eligible(int(subtotal_idr or 0)):
             price_val += (
-                f"\n🏦 *Transaksi ≥ Rp 1.000.000 **bebas biaya admin QRIS** & bisa bayar via **Transfer Bank (BCA / BRI / SeaBank)**: "
-                f"**{format_rupiah(int(subtotal_idr or 0))}**!*"
+                f"\n🏦 *Transaksi ≥ Rp 1.000.000 bisa bayar via **Transfer Bank (BCA / BRI / SeaBank)**: "
+                f"**{format_rupiah(int(subtotal_idr or 0))}** (tanpa biaya admin QRIS 0,7%)!*"
             )
         embed.add_field(
             name="Rincian Harga",
@@ -835,7 +826,7 @@ async def issue_bank_transfer_for_ticket_draft(
         pct_str = format_discount_percent(float(draft.get("discount_percent") or 0))
         price_lines.append(f"Harga Normal: ~~{format_rupiah(base_sub)}~~")
         price_lines.append(f"🎉 Diskon Bulk Discord ({pct_str}%): **-{format_rupiah(disc_amt)}**")
-    price_lines.append("Biaya Admin: **Rp 0** *(Bebas biaya admin QRIS)*")
+    price_lines.append("Biaya Admin: **Rp 0** *(Tanpa biaya admin QRIS 0,7%; biaya transfer antarbank ditanggung pengirim)*")
     price_lines.append(f"**Total Transfer: {format_rupiah(subtotal_idr)}**")
 
     embed = discord.Embed(
@@ -892,20 +883,15 @@ async def send_payment_method_choice_for_ticket_draft(
     order_line = f"Order Number: `{order_number}`\n" if order_number else ""
     method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
 
-    qris_fee_note = (
-        "*(Bebas biaya admin ≥ Rp 1.000.000!)*"
-        if admin_fee_idr == 0
-        else f"*(termasuk biaya admin {format_rupiah(admin_fee_idr)})*"
-    )
     embed = discord.Embed(
         title=f"💳 Pilih Metode Pembayaran — Revisi #{rev_no}",
         description=(
             f"{order_line}"
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`) • "
             f"Roblox: `{draft.get('roblox_username') or '-'}`\n\n"
-            "Karena transaksi kamu **≥ Rp 1.000.000**, biaya admin 0,7% **GRATIS (Rp 0)** dan kamu bisa pilih salah satu metode pembayaran:\n"
-            f"1. **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Bebas biaya admin)*\n"
-            f"2. **💳 QRIS Dinamis** — **{format_rupiah(total_qris_idr)}** {qris_fee_note}\n\n"
+            "Karena transaksi kamu **≥ Rp 1.000.000**, kamu bisa pilih salah satu metode pembayaran:\n"
+            f"1. **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Tanpa biaya admin QRIS 0,7%)*\n"
+            f"2. **💳 QRIS Dinamis** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*\n\n"
             "Klik tombol pilihan kamu di bawah ya kak! 👇"
         ),
         color=0x2ECC71,
