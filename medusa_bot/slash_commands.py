@@ -114,7 +114,11 @@ from .helpers import (
 )
 from .rating import ManualRatingSetupView, RatingAdminProductView, RatingRequestView
 from .tickets.store import get_ticket_store
-from .tickets.views import TicketPanelView, handle_ticket_modal_submit
+from .tickets.views import (
+    TicketPanelView,
+    handle_ticket_component_interaction,
+    handle_ticket_modal_submit,
+)
 
 
 class PaymentContextModal(discord.ui.Modal, title="Upload Payment"):
@@ -2806,6 +2810,8 @@ def register_slash_commands(bot):
                 return
 
             if interaction.type == discord.InteractionType.component:
+                if await handle_ticket_component_interaction(bot, interaction, custom_id):
+                    return
                 if custom_id == STICKY_ELIGIBLE_BUTTON_ID:
                     await open_eligible_modal(bot, interaction)
                 elif custom_id == STICKY_CALCULATE_BUTTON_ID:

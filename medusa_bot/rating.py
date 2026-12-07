@@ -195,6 +195,17 @@ class RatingAdminModal(discord.ui.Modal):
                 )
                 return
 
+        ticket_channel_id_for_session = None
+        if interaction.channel:
+            try:
+                from .tickets.store import get_ticket_store
+
+                t_existing = await get_ticket_store().get_ticket(interaction.channel.id)
+                if t_existing and t_existing.get("status") != "CLOSED":
+                    ticket_channel_id_for_session = interaction.channel.id
+            except Exception:
+                pass
+
         save_rating_session(
             sent_msg.id,
             {
@@ -205,6 +216,7 @@ class RatingAdminModal(discord.ui.Modal):
                 "admin_mention": admin_mention,
                 "guild_id": interaction.guild.id,
                 "guild_name": interaction.guild.name,
+                **({"ticket_channel_id": ticket_channel_id_for_session} if ticket_channel_id_for_session else {}),
             },
         )
 
@@ -509,6 +521,16 @@ class RatingModal(discord.ui.Modal):
         sibling_channel_id = meta.get("sibling_channel_id")
         sibling_message_id = meta.get("sibling_message_id")
 
+        if not ticket_channel_id and target_message and target_message.channel:
+            try:
+                from .tickets.store import get_ticket_store
+
+                fallback_t = await get_ticket_store().get_ticket(target_message.channel.id)
+                if fallback_t and fallback_t.get("status") != "CLOSED":
+                    ticket_channel_id = target_message.channel.id
+            except Exception:
+                pass
+
         if ticket_channel_id:
             from .tickets.store import get_ticket_store
 
@@ -543,9 +565,9 @@ class RatingModal(discord.ui.Modal):
             return
 
         if ticket_channel_id:
-            from .tickets.store import get_ticket_store
+            from .tickets.manager import schedule_ticket_auto_close_after_rating
 
-            await get_ticket_store().update_ticket(int(ticket_channel_id), rating_submitted=1)
+            await schedule_ticket_auto_close_after_rating(interaction.client, int(ticket_channel_id))
         if sibling_message_id:
             delete_rating_session(int(sibling_message_id))
 

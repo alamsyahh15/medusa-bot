@@ -1398,11 +1398,72 @@ async def create_support_ticket_channel(
     return channel, f"Support ticket kamu udah siap di {channel.mention}! 💬"
 
 
+CHAT_PROOF_CONFIRM_PREFIX = "medusa:ticket:confirm_chat_proof:"
+CHAT_PROOF_IGNORE_PREFIX = "medusa:ticket:ignore_chat_proof:"
+
+
+async def maybe_prompt_chat_image_as_proof(
+    message: discord.Message,
+    ticket: dict,
+) -> bool:
+    """
+    Safeguard against non-payment screenshots (e.g. Roblox item / gamepass / profile pics)
+    being blindly treated as payment proof:
+    - Never auto-locks or marks an order PAID from raw chat images.
+    - Only when status == AWAITING_PAYMENT with an active unlocked payment instruction,
+      asks the customer to explicitly confirm via button whether the photo is payment proof.
+    """
+    if ticket.get("ticket_type", "order") != "order":
+        return False
+    if ticket.get("status") != "AWAITING_PAYMENT":
+        return False
+
+    store = get_ticket_store()
+    draft = await store.get_draft(message.channel.id) or {}
+    if int(draft.get("is_locked") or 0) == 1:
+        return False
+    if draft.get("qris_status") != "ACTIVE":
+        return False
+
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Ya, Ini Bukti Bayar",
+            emoji="✅",
+            style=discord.ButtonStyle.success,
+            custom_id=f"{CHAT_PROOF_CONFIRM_PREFIX}{message.id}",
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Bukan Bukti Bayar",
+            emoji="❌",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"{CHAT_PROOF_IGNORE_PREFIX}{message.id}",
+        )
+    )
+    view.stop()
+
+    try:
+        await message.reply(
+            content=(
+                "📸 Apakah gambar di atas **bukti pembayaran** untuk pesanan kamu?\n"
+                "• Kalau **iya**, klik **✅ Ya, Ini Bukti Bayar** di bawah.\n"
+                "• Kalau **bukan** (misal screenshot item/gamepass/akun), klik **❌ Bukan Bukti Bayar** atau abaikan aja ya kak!"
+            ),
+            view=view,
+            mention_author=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
 async def handle_ticket_channel_message(bot, message: discord.Message) -> bool:
     """
     Lightweight non-AI listener inside ticket channels:
     - Records message text to SQLite for transcript export on close
-    - Detects payment proof images if customer attaches one directly (when visible)
+    - Prompts confirmation if customer sends an image while AWAITING_PAYMENT (never auto-marks PAID)
     """
     if not message or not message.guild or not message.author or message.author.bot:
         return False
@@ -1419,8 +1480,10 @@ async def handle_ticket_channel_message(bot, message: discord.Message) -> bool:
 
     if is_owner:
         image_url = get_message_image_url(message)
-        if image_url and ticket.get("status") in ("AWAITING_PAYMENT", "QUOTED"):
-            await handle_proof_upload_from_url(bot, message.channel, message.author, ticket, image_url)
+        if image_url:
+            await maybe_prompt_chat_image_as_proof(message, ticket)
+            log_text = f"{content} [Lampiran Gambar]".strip() if content else "[Lampiran Gambar]"
+            await store.append_message(message.channel.id, "user", log_text, author_name=str(message.author))
             return True
         if content:
             await store.append_message(message.channel.id, "user", content, author_name=str(message.author))
@@ -1580,7 +1643,8 @@ async def handle_proof_upload_from_url(
     return False, f"Bukti masuk ke ticket Discord, tapi sync ke web gagal: {sync_error}"
 
 
-AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 4 * 3600  # 4 hour
+AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 4 * 3600  # 4 hours if customer hasn't rated
+AUTO_CLOSE_AFTER_RATING_SECONDS = 3 * 3600  # 3 hours after customer submits rating
 
 METHOD_TO_RATING_PRODUCT = {
     "group": "Robux Payout",
@@ -1658,7 +1722,11 @@ async def complete_ticket_order(
     invoice_embed.add_field(name="Admin Handler", value=admin_user.mention, inline=True)
     invoice_embed.add_field(name="Waktu Selesai", value=format_datetime_gmt7(completed_dt), inline=True)
     auto_close_dt = datetime.fromtimestamp(auto_close_ts, tz=timezone.utc)
-    invoice_embed.set_footer(text=f"MedusaBlox • Ticket otomatis ditutup dalam 1 jam ({format_datetime_gmt7(auto_close_dt)})")
+    complete_hours = max(1, AUTO_CLOSE_AFTER_COMPLETE_SECONDS // 3600)
+    rating_hours = max(1, AUTO_CLOSE_AFTER_RATING_SECONDS // 3600)
+    invoice_embed.set_footer(
+        text=f"MedusaBlox • Ticket otomatis ditutup dalam {complete_hours} jam ({format_datetime_gmt7(auto_close_dt)})"
+    )
 
     # 2. Rating Form Embed (exact format of medusa_bot/rating.py)
     rating_embed = discord.Embed(
@@ -1667,8 +1735,9 @@ async def complete_ticket_order(
             f"Halo <@{customer_id}>! Terima kasih telah berbelanja di **{guild.name}**.\n"
             "Silakan pilih **rating bintang (1 sampai 5)** pada menu dropdown di bawah "
             "dan tuliskan ulasan/testimoni kamu.\n\n"
-            f"⏳ *Ticket ini akan otomatis ditutup <t:{auto_close_ts}:R> (1 jam). "
-            "Jika belum sempat mengisi rating hingga waktu tersebut, sistem otomatis mengirimkan rating ⭐⭐⭐⭐⭐.*"
+            f"⏳ *Ticket ini akan otomatis ditutup <t:{auto_close_ts}:R> ({complete_hours} jam), "
+            f"atau {rating_hours} jam setelah kamu selesai mengisi rating. "
+            "Jika belum sempat mengisi rating hingga batas waktu, sistem otomatis mengirimkan rating ⭐⭐⭐⭐⭐.*"
         ),
         color=0x2B2D31,
         timestamp=completed_dt,
@@ -1743,17 +1812,64 @@ async def complete_ticket_order(
         rating_admin_id=str(admin_user.id),
         rating_ticket_message_id=str(ticket_msg.id),
         rating_dm_message_id=str(dm_msg.id) if dm_msg else None,
-        escalated_reason=f"Pesanan selesai oleh {admin_user} (auto-close 1 jam)",
+        escalated_reason=f"Pesanan selesai oleh {admin_user} (auto-close {complete_hours} jam)",
     )
     await store.append_message(
         channel.id,
         "admin",
-        f"[Pesanan Selesai] Invoice #{rating_order_id} ({web_order_number}) & rating dikirim. Auto-close dalam 1 jam.",
+        f"[Pesanan Selesai] Invoice #{rating_order_id} ({web_order_number}) & rating dikirim. Auto-close dalam {complete_hours} jam.",
         author_name=str(admin_user),
     )
 
     await _sync_ticket_summary_to_web(bot, updated_ticket or ticket, draft, closed=False)
-    return True, f"Pesanan selesai!{web_done_note} Invoice & form rating {dm_status_note} Ticket auto-close dalam 1 jam."
+    return True, f"Pesanan selesai!{web_done_note} Invoice & form rating {dm_status_note} Ticket auto-close dalam {complete_hours} jam (atau {rating_hours} jam setelah rating)."
+
+
+async def schedule_ticket_auto_close_after_rating(
+    bot,
+    ticket_channel_id: int,
+) -> Optional[int]:
+    """
+    Called immediately when a customer submits a rating for a ticket (via ticket channel or DM).
+    Schedules/resets the ticket auto-close timer to 3 hours from rating completion.
+    """
+    store = get_ticket_store()
+    ticket = await store.get_ticket(int(ticket_channel_id))
+    if not ticket or ticket.get("status") == "CLOSED":
+        return None
+
+    now = now_ts()
+    auto_close_ts = now + AUTO_CLOSE_AFTER_RATING_SECONDS
+    rating_hours = max(1, AUTO_CLOSE_AFTER_RATING_SECONDS // 3600)
+
+    await store.update_ticket(
+        int(ticket_channel_id),
+        status="COMPLETED",
+        ai_paused=1,
+        rating_submitted=1,
+        completed_at=ticket.get("completed_at") or now,
+        auto_close_at=auto_close_ts,
+        escalated_reason=f"Customer selesai rating (auto-close {rating_hours} jam)",
+    )
+    await store.append_message(
+        int(ticket_channel_id),
+        "user",
+        f"[Rating Terkirim] Auto-close ticket dijadwalkan dalam {rating_hours} jam.",
+        author_name=str(ticket.get("username") or "Customer"),
+    )
+
+    try:
+        ch = bot.get_channel(int(ticket_channel_id))
+        if ch is None:
+            ch = await bot.fetch_channel(int(ticket_channel_id))
+        if isinstance(ch, discord.TextChannel):
+            await ch.send(
+                f"⭐ Terima kasih atas rating & ulasannya kak! Ticket ini akan otomatis ditutup <t:{auto_close_ts}:R> (**{rating_hours} jam**)."
+            )
+    except Exception:
+        pass
+
+    return auto_close_ts
 
 
 async def run_ticket_auto_close_sweep(bot) -> None:
@@ -1775,8 +1891,9 @@ async def run_ticket_auto_close_sweep(bot) -> None:
         channel_id = int(ticket["channel_id"])
         guild_id = int(ticket["guild_id"])
         try:
-            # 1. Auto 5-star rating if customer didn't respond within 1 hour
-            if int(ticket.get("rating_submitted") or 0) == 0:
+            was_already_rated = int(ticket.get("rating_submitted") or 0) == 1
+            # 1. Auto 5-star rating if customer didn't respond within deadline
+            if not was_already_rated:
                 draft = await store.get_draft(channel_id) or {}
                 guild = bot.get_guild(guild_id)
                 guild_name = guild.name if guild else "MedusaBlox"
@@ -1857,11 +1974,16 @@ async def run_ticket_auto_close_sweep(bot) -> None:
             guild = bot.get_guild(guild_id)
             channel = guild.get_channel(channel_id) if guild else bot.get_channel(channel_id)
             if isinstance(channel, discord.TextChannel):
+                close_reason = (
+                    f"Auto-close otomatis {max(1, AUTO_CLOSE_AFTER_RATING_SECONDS // 3600)} jam setelah customer selesai rating"
+                    if was_already_rated
+                    else f"Auto-close otomatis {max(1, AUTO_CLOSE_AFTER_COMPLETE_SECONDS // 3600)} jam setelah pesanan selesai"
+                )
                 await close_ticket_channel(
                     bot=bot,
                     channel=channel,
                     closed_by=bot.user,
-                    reason="Auto-close otomatis 1 jam setelah pesanan selesai",
+                    reason=close_reason,
                 )
             else:
                 await store.update_ticket(channel_id, status="CLOSED", closed_at=now_ts())

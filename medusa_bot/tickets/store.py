@@ -288,7 +288,7 @@ class TicketStore:
             rows = conn.execute(
                 """
                 SELECT * FROM tickets
-                WHERE status = 'COMPLETED'
+                WHERE status != 'CLOSED'
                   AND auto_close_at IS NOT NULL
                   AND auto_close_at <= ?
                 """,

@@ -11,8 +11,8 @@ from ..tickets.manager import (
     confirm_and_create_ticket_order,
     escalate_ticket,
     get_missing_draft_slots,
-    handle_proof_upload_from_url,
     is_staff_member,
+    maybe_prompt_chat_image_as_proof,
 )
 from ..tickets.store import get_ticket_store, now_ts
 from .guardrails import (
@@ -208,11 +208,19 @@ async def handle_ticket_message_event(bot, message: discord.Message) -> bool:
     if not is_ticket_owner:
         return True
 
-    # Hard Guardrail: Payment proof image locks draft, syncs PAID to web, & pings Support Role
+    # Safeguard: never blindly treat random chat images as payment proof;
+    # prompt confirmation button when status == AWAITING_PAYMENT & payment instruction is active.
     image_url = get_message_image_url(message)
-    if image_url and ticket.get("ticket_type", "order") == "order" and ticket.get("status") in ("AWAITING_PAYMENT", "QUOTED"):
-        await handle_proof_upload_from_url(bot, message.channel, message.author, ticket, image_url)
-        return True
+    if image_url:
+        prompted = await maybe_prompt_chat_image_as_proof(message, ticket)
+        if prompted and not content:
+            await store.append_message(
+                message.channel.id,
+                role="user",
+                content="[Lampiran Gambar]",
+                author_name=str(message.author),
+            )
+            return True
 
     if not content:
         if not message.attachments and not message.embeds:

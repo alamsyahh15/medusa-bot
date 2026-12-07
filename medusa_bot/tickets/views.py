@@ -12,12 +12,15 @@ from ..helpers import (
     extract_modal_attachment,
     extract_modal_values,
     format_rupiah,
+    get_message_image_url,
     log_debug,
     sanitize_roblox_username,
 )
 from ..remote_sync import fetch_in_stock_limited_items
 from ..stock import format_robux_amount, load_stock_info
 from .manager import (
+    CHAT_PROOF_CONFIRM_PREFIX,
+    CHAT_PROOF_IGNORE_PREFIX,
     build_draft_summary_embed,
     check_username_commun_eligibility,
     close_ticket_channel,
@@ -601,6 +604,120 @@ async def _handle_close_ticket_action(interaction: discord.Interaction) -> None:
         closed_by=interaction.user,
         reason=f"Ditutup via tombol oleh {interaction.user}",
     )
+
+
+async def handle_ticket_component_interaction(
+    bot,
+    interaction: discord.Interaction,
+    custom_id: str,
+) -> bool:
+    """
+    Handles dynamic ticket component buttons (e.g. confirming whether a chat image is payment proof).
+    """
+    if custom_id.startswith(CHAT_PROOF_IGNORE_PREFIX):
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+            return True
+        store = get_ticket_store()
+        ticket = await store.get_ticket(interaction.channel.id)
+        if ticket:
+            is_owner = str(interaction.user.id) == str(ticket.get("user_id"))
+            if not (is_owner or is_staff_member(interaction.user, interaction.guild)):
+                await interaction.response.send_message(
+                    "❌ Hanya pembuat ticket atau admin/support yang bisa mengonfirmasi.",
+                    ephemeral=True,
+                )
+                return True
+        await interaction.response.defer(ephemeral=True)
+        try:
+            if interaction.message:
+                await interaction.message.delete()
+        except Exception:
+            try:
+                if interaction.message:
+                    await interaction.message.edit(
+                        content="👍 Oke kak, foto tersebut tidak dijadikan bukti pembayaran.",
+                        view=None,
+                    )
+            except Exception:
+                pass
+        await interaction.followup.send("👍 Sip, foto tersebut tidak dijadikan bukti pembayaran.", ephemeral=True)
+        return True
+
+    if custom_id.startswith(CHAT_PROOF_CONFIRM_PREFIX):
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+            return True
+        msg_id_str = custom_id[len(CHAT_PROOF_CONFIRM_PREFIX) :].strip()
+        store = get_ticket_store()
+        ticket = await store.get_ticket(interaction.channel.id)
+        if not ticket or ticket.get("status") == "CLOSED":
+            await interaction.response.send_message("❌ Ticket sudah ditutup atau tidak ditemukan.", ephemeral=True)
+            return True
+
+        is_owner = str(interaction.user.id) == str(ticket.get("user_id"))
+        if not (is_owner or is_staff_member(interaction.user, interaction.guild)):
+            await interaction.response.send_message(
+                "❌ Hanya pembuat ticket atau admin/support yang bisa mengonfirmasi bukti pembayaran.",
+                ephemeral=True,
+            )
+            return True
+
+        draft = await store.get_draft(interaction.channel.id) or {}
+        if int(draft.get("is_locked") or 0) == 1:
+            await interaction.response.send_message(
+                "ℹ️ Bukti pembayaran untuk order ini sudah tersimpan sebelumnya.",
+                ephemeral=True,
+            )
+            try:
+                if interaction.message:
+                    await interaction.message.edit(view=None)
+            except Exception:
+                pass
+            return True
+
+        if not msg_id_str.isdigit():
+            await interaction.response.send_message("❌ Pesan gambar tidak valid.", ephemeral=True)
+            return True
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            orig_msg = await interaction.channel.fetch_message(int(msg_id_str))
+        except Exception:
+            await interaction.followup.send(
+                "❌ Pesan gambar tidak ditemukan (mungkin sudah dihapus). Gunakan tombol **📸 Upload Bukti Bayar** ya kak.",
+                ephemeral=True,
+            )
+            return True
+
+        image_url = get_message_image_url(orig_msg)
+        if not image_url:
+            await interaction.followup.send(
+                "❌ Tidak ada lampiran gambar di pesan tersebut. Gunakan tombol **📸 Upload Bukti Bayar** ya kak.",
+                ephemeral=True,
+            )
+            return True
+
+        ok, feedback = await handle_proof_upload_from_url(
+            bot,
+            interaction.channel,
+            orig_msg.author,
+            ticket,
+            image_url,
+        )
+        try:
+            if interaction.message:
+                await interaction.message.delete()
+        except Exception:
+            try:
+                if interaction.message:
+                    await interaction.message.edit(view=None)
+            except Exception:
+                pass
+
+        prefix = "✅ " if ok else "⚠️ "
+        await interaction.followup.send(f"{prefix}{feedback}", ephemeral=True)
+        return True
+
+    return False
 
 
 async def handle_ticket_modal_submit(
