@@ -1307,7 +1307,7 @@ async def handle_proof_upload_from_url(
     return False, f"Bukti masuk ke ticket Discord, tapi sync ke web gagal: {sync_error}"
 
 
-AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 1 * 3600  # 1 hour
+AUTO_CLOSE_AFTER_COMPLETE_SECONDS = 4 * 3600  # 4 hour
 
 METHOD_TO_RATING_PRODUCT = {
     "group": "Robux Payout",
