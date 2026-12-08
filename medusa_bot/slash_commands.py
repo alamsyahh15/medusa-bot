@@ -26,6 +26,8 @@ from .config import (
     get_merchant_product_names,
     get_order_role_ids,
     get_rating_log_config,
+    get_server_tag_config,
+    get_server_tag_discount_config,
     get_sticky_config,
     get_ticket_ai_config,
     has_qris_config,
@@ -113,6 +115,12 @@ from .helpers import (
     validate_qris,
 )
 from .rating import ManualRatingSetupView, RatingAdminProductView, RatingRequestView
+from .server_tag import (
+    check_member_has_server_tag,
+    resolve_server_tag_role,
+    run_server_tag_role_sweep,
+    sync_member_server_tag_role,
+)
 from .tickets.store import get_ticket_store
 from .tickets.views import (
     TicketPanelView,
@@ -930,7 +938,13 @@ def register_slash_commands(bot):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(embed=build_calc_result_embed(calc_mode, amount))
+        has_tag_calc = False
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            checked_tag, _ = await check_member_has_server_tag(bot, interaction.guild, interaction.user, force_rest=False)
+            has_tag_calc = bool(checked_tag)
+        await interaction.response.send_message(
+            embed=build_calc_result_embed(calc_mode, amount, has_server_tag=has_tag_calc)
+        )
         if interaction.guild and interaction.channel:
             await refresh_channel_stickies(bot, interaction.guild.id, interaction.channel.id, force=True)
 
@@ -1527,8 +1541,17 @@ def register_slash_commands(bot):
             return
 
         await interaction.response.defer(thinking=True)
+        has_tag_order = False
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            checked_tag, _ = await sync_member_server_tag_role(bot, interaction.user, force_rest=True, source="order_slash")
+            has_tag_order = bool(checked_tag)
         try:
-            order_response = await place_external_order(bot.http_session, username, parsed_amount)
+            order_response = await place_external_order(
+                bot.http_session,
+                username,
+                parsed_amount,
+                has_server_tag=has_tag_order,
+            )
         except Exception as e:
             await interaction.followup.send(f"❌ Gagal membuat order: {e}")
             return
@@ -1635,8 +1658,22 @@ def register_slash_commands(bot):
             return
 
         await interaction.response.defer(thinking=True)
+        has_tag_dm = False
+        if interaction.guild:
+            target_member = interaction.guild.get_member(target_user.id)
+            if target_member:
+                checked_tag, _ = await sync_member_server_tag_role(bot, target_member, force_rest=True, source="dm_order")
+                has_tag_dm = bool(checked_tag)
+            else:
+                checked_tag, _ = await check_member_has_server_tag(bot, interaction.guild, target_user, force_rest=True)
+                has_tag_dm = bool(checked_tag)
         try:
-            order_response = await place_external_order(bot.http_session, username, parsed_amount)
+            order_response = await place_external_order(
+                bot.http_session,
+                username,
+                parsed_amount,
+                has_server_tag=has_tag_dm,
+            )
         except Exception as e:
             await interaction.followup.send(f"❌ Gagal membuat order: {e}")
             return
@@ -2797,7 +2834,13 @@ def register_slash_commands(bot):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(embed=build_calc_result_embed(calc_mode, num_amount))
+        has_tag_calc2 = False
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            checked_tag, _ = await check_member_has_server_tag(bot, interaction.guild, interaction.user, force_rest=False)
+            has_tag_calc2 = bool(checked_tag)
+        await interaction.response.send_message(
+            embed=build_calc_result_embed(calc_mode, num_amount, has_server_tag=has_tag_calc2)
+        )
         if interaction.guild and interaction.channel:
             await refresh_channel_stickies(bot, interaction.guild.id, interaction.channel.id, force=True)
 
@@ -3060,7 +3103,13 @@ def register_slash_commands(bot):
                         )
                         return
 
-                    await interaction.response.send_message(embed=build_calc_result_embed(calc_mode, amount))
+                    has_tag_modal = False
+                    if interaction.guild and isinstance(interaction.user, discord.Member):
+                        checked_tag, _ = await check_member_has_server_tag(bot, interaction.guild, interaction.user, force_rest=False)
+                        has_tag_modal = bool(checked_tag)
+                    await interaction.response.send_message(
+                        embed=build_calc_result_embed(calc_mode, amount, has_server_tag=has_tag_modal)
+                    )
                     if interaction.guild and interaction.channel:
                         await refresh_channel_stickies(bot, interaction.guild.id, interaction.channel.id, force=True)
         except Exception as e:
@@ -3190,3 +3239,78 @@ def register_slash_commands(bot):
             status="COLLECTING" if ticket.get("status") == "ESCALATED_ADMIN" else ticket.get("status"),
         )
         await interaction.response.send_message("🤖 AI CS diaktifkan kembali untuk channel ticket ini.")
+
+    @bot.tree.command(
+        name="cek_tag",
+        description="Cek status Server Tag MDS, klaim role Anak Medusa, & lihat benefit diskon order",
+    )
+    async def cek_tag_slash(interaction: discord.Interaction):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("❌ Command ini hanya bisa digunakan di dalam server.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        has_tag, status_msg = await sync_member_server_tag_role(
+            bot,
+            interaction.user,
+            force_rest=True,
+            source="cek_tag",
+        )
+        role = resolve_server_tag_role(interaction.guild)
+        tag_disc = get_server_tag_discount_config()
+        tag_enabled = bool(tag_disc.get("enabled")) and float(tag_disc.get("discount_percent") or 0) > 0
+        tag_min = int(tag_disc.get("min_robux", 1000))
+        tag_pct = format_discount_percent(float(tag_disc.get("discount_percent", 1.0)))
+        tag_min_label = f"{tag_min:,}".replace(",", ".")
+
+        if has_tag:
+            embed = discord.Embed(
+                title="🏷️ Server Tag Aktif — Anak Medusa!",
+                description=f"✅ {status_msg}",
+                color=0x2ECC71,
+            )
+        else:
+            embed = discord.Embed(
+                title="🏷️ Server Tag Belum Aktif",
+                description=(
+                    f"ℹ️ {status_msg}\n\n"
+                    f"Pasang Server Tag **{interaction.guild.name}** di profil Discord kamu untuk otomatis dapat role "
+                    f"**{role.mention if role else 'Anak Medusa'}** & benefit diskon order!"
+                ),
+                color=0xF59E0B,
+            )
+
+        if tag_enabled:
+            embed.add_field(
+                name="🎁 Benefit Diskon Order",
+                value=f"Diskon **{tag_pct}%** otomatis untuk pembelian minimal **{tag_min_label} Robux** (Ticket, `/calc`, `/order`, `/dm-order`).",
+                inline=False,
+            )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(
+        name="tag_sync",
+        description="Sinkronkan manual role Anak Medusa untuk 1 member atau seluruh pemegang role (Admin)",
+    )
+    @app_commands.describe(member="Pilih member tertentu (kosongkan untuk sweep seluruh pemegang role di server)")
+    async def tag_sync_slash(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+        if not await ensure_order_interaction_access(interaction):
+            return
+        if not interaction.guild:
+            await interaction.response.send_message("❌ Command ini hanya untuk di dalam server.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if member:
+            has_tag, msg = await sync_member_server_tag_role(bot, member, force_rest=True, source="admin_sync")
+            icon = "✅" if has_tag else "ℹ️"
+            await interaction.followup.send(f"{icon} **{member.mention}**: {msg}", ephemeral=True)
+            return
+
+        await run_server_tag_role_sweep(bot)
+        cfg = get_server_tag_config(interaction.guild.id)
+        role = resolve_server_tag_role(interaction.guild)
+        await interaction.followup.send(
+            f"✅ Sinkronisasi role Server Tag (**{role.name if role else cfg.get('role_name', 'Anak Medusa')}**) selesai dijalankan.",
+            ephemeral=True,
+        )

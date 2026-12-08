@@ -17,6 +17,7 @@ from ..helpers import (
     sanitize_roblox_username,
 )
 from ..remote_sync import fetch_in_stock_limited_items
+from ..server_tag import check_member_has_server_tag
 from ..stock import format_robux_amount, load_stock_info
 from .manager import (
     CHAT_PROOF_CONFIRM_PREFIX,
@@ -478,7 +479,11 @@ async def _handle_switch_to_send_and_confirm(interaction: discord.Interaction) -
         return
 
     await interaction.response.defer(ephemeral=True, thinking=True)
-    send_quote = compute_deterministic_quote("send", int(draft["robux_amount"]))
+    send_quote = compute_deterministic_quote(
+        "send",
+        int(draft["robux_amount"]),
+        has_server_tag=bool(draft.get("has_server_tag")),
+    )
     if not send_quote.get("ok"):
         await interaction.followup.send(f"❌ {send_quote.get('message')}", ephemeral=True)
         return
@@ -822,14 +827,6 @@ async def handle_ticket_modal_submit(
         )
         return True
 
-    quote = compute_quote_from_user_input(norm_method, raw_amount, raw_currency)
-    if not quote.get("ok"):
-        await interaction.response.send_message(f"❌ {quote.get('message')}", ephemeral=True)
-        return True
-
-    parsed_robux = int(quote["robux_amount"])
-    conversion_note = quote.get("conversion_note")
-
     if custom_id == MODAL_OPEN_TICKET_ID:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("❌ Ticket hanya dapat dibuat di dalam server.", ephemeral=True)
@@ -844,6 +841,19 @@ async def handle_ticket_modal_submit(
             return True
 
         await interaction.response.defer(ephemeral=True, thinking=True)
+        has_tag_open, _ = await check_member_has_server_tag(bot, interaction.guild, interaction.user, force_rest=True)
+        quote = compute_quote_from_user_input(
+            norm_method,
+            raw_amount,
+            raw_currency,
+            has_server_tag=bool(has_tag_open),
+        )
+        if not quote.get("ok"):
+            await interaction.followup.send(f"❌ {quote.get('message')}", ephemeral=True)
+            return True
+
+        parsed_robux = int(quote["robux_amount"])
+        conversion_note = quote.get("conversion_note")
         channel, msg = await create_ticket_channel(
             bot=bot,
             guild=interaction.guild,
@@ -880,6 +890,25 @@ async def handle_ticket_modal_submit(
         return True
 
     await interaction.response.defer(ephemeral=True, thinking=True)
+    owner_member = interaction.guild.get_member(int(ticket["user_id"]))
+    has_tag_rev = bool(draft.get("has_server_tag"))
+    if owner_member:
+        checked_tag, _ = await check_member_has_server_tag(bot, interaction.guild, owner_member, force_rest=False)
+        if checked_tag is not None:
+            has_tag_rev = bool(checked_tag)
+
+    quote = compute_quote_from_user_input(
+        norm_method,
+        raw_amount,
+        raw_currency,
+        has_server_tag=has_tag_rev,
+    )
+    if not quote.get("ok"):
+        await interaction.followup.send(f"❌ {quote.get('message')}", ephemeral=True)
+        return True
+
+    parsed_robux = int(quote["robux_amount"])
+    conversion_note = quote.get("conversion_note")
     elig = await check_username_commun_eligibility(getattr(bot, "http_session", None), clean_username)
     resolved_rblx = elig.get("username") or clean_username
     elig_status = ("ELIGIBLE" if elig.get("eligible") else "NOT_ELIGIBLE") if elig.get("checked") else "UNKNOWN"
@@ -894,6 +923,7 @@ async def handle_ticket_modal_submit(
         roblox_username=resolved_rblx,
         method=norm_method,
         robux_amount=parsed_robux,
+        has_server_tag=1 if has_tag_rev else 0,
         gamepass_id=(parsed_gamepass_id or draft.get("gamepass_id")) if norm_method == "gamepass" else None,
         unit_rate=quote["unit_rate"],
         base_subtotal_idr=quote["base_subtotal_idr"],
@@ -912,7 +942,7 @@ async def handle_ticket_modal_submit(
     updated_ticket = await store.update_ticket(interaction.channel.id, status="QUOTED") or ticket
 
     if norm_method == "group" and elig_status == "NOT_ELIGIBLE":
-        send_quote = compute_deterministic_quote("send", parsed_robux)
+        send_quote = compute_deterministic_quote("send", parsed_robux, has_server_tag=has_tag_rev)
         fallback_embed = discord.Embed(
             title=f"⚠️ Revisi #{new_rev} — Akun Belum Eligible Via Commun",
             description=(
@@ -932,6 +962,7 @@ async def handle_ticket_modal_submit(
                     discount_percent=send_quote.get("discount_percent"),
                     discount_idr=send_quote.get("discount_idr"),
                     total_label="Total Bayar",
+                    rate_note=send_quote.get("rate_note"),
                 ),
                 inline=False,
             )

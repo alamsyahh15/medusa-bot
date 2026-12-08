@@ -2,7 +2,7 @@ from typing import Any
 
 import discord
 
-from ..config import get_bulk_discount_config, get_calc_min_robux, get_calc_rates
+from ..config import get_bulk_discount_config, get_calc_min_robux, get_calc_rates, get_server_tag_discount_config
 from ..helpers import extract_gamepass_id, format_discount_percent, format_rupiah, sanitize_roblox_username
 from ..remote_sync import fetch_in_stock_limited_items
 from ..stock import format_robux_amount, load_stock_info
@@ -172,6 +172,7 @@ async def execute_tool(
         conversion_note = None
         exact_quote = None
         budget_val = 0
+        has_server_tag = bool(draft.get("has_server_tag"))
 
         if budget_idr is not None:
             try:
@@ -180,13 +181,22 @@ async def execute_tool(
                 budget_val = 0
             if budget_val > 0 and final_method in SELF_ORDER_METHODS:
                 if exact_budget:
-                    exact_quote = compute_exact_budget_quote(final_method, budget_val)
+                    exact_quote = compute_exact_budget_quote(
+                        final_method,
+                        budget_val,
+                        has_server_tag=has_server_tag,
+                    )
                     if not exact_quote.get("ok"):
                         return exact_quote
                     final_amount = int(exact_quote["robux_amount"])
                     conversion_note = exact_quote.get("conversion_note")
                 else:
-                    quote_idr = compute_quote_from_user_input(final_method, str(budget_val), "idr")
+                    quote_idr = compute_quote_from_user_input(
+                        final_method,
+                        str(budget_val),
+                        "idr",
+                        has_server_tag=has_server_tag,
+                    )
                     if not quote_idr.get("ok"):
                         return quote_idr
                     final_amount = int(quote_idr["robux_amount"])
@@ -224,7 +234,11 @@ async def execute_tool(
         quote = None
         qris_superseded = False
         if final_amount and final_method in SELF_ORDER_METHODS:
-            quote = exact_quote if exact_quote is not None else compute_deterministic_quote(final_method, int(final_amount))
+            quote = (
+                exact_quote
+                if exact_quote is not None
+                else compute_deterministic_quote(final_method, int(final_amount), has_server_tag=has_server_tag)
+            )
             if not quote.get("ok"):
                 return quote
 
@@ -259,9 +273,9 @@ async def execute_tool(
 
             if final_method == "group" and updates.get("eligibility_status") == "NOT_ELIGIBLE":
                 send_q = (
-                    compute_exact_budget_quote("send", budget_val)
+                    compute_exact_budget_quote("send", budget_val, has_server_tag=has_server_tag)
                     if (exact_budget and budget_val > 0)
-                    else compute_deterministic_quote("send", int(final_amount))
+                    else compute_deterministic_quote("send", int(final_amount), has_server_tag=has_server_tag)
                 )
                 if send_q.get("ok"):
                     fallback_send_quote = {
@@ -327,7 +341,11 @@ async def execute_tool(
         draft = await store.get_draft(channel.id) or {}
         if draft.get("method") == "group" and draft.get("eligibility_status") == "NOT_ELIGIBLE":
             send_q = (
-                compute_deterministic_quote("send", int(draft["robux_amount"]))
+                compute_deterministic_quote(
+                    "send",
+                    int(draft["robux_amount"]),
+                    has_server_tag=bool(draft.get("has_server_tag")),
+                )
                 if draft.get("robux_amount")
                 else None
             )
@@ -352,6 +370,7 @@ async def execute_tool(
         rates = get_calc_rates()
         min_robux = get_calc_min_robux()
         disc = get_bulk_discount_config()
+        tag_disc = get_server_tag_discount_config()
         return {
             "ok": True,
             "min_robux": min_robux,
@@ -364,6 +383,18 @@ async def execute_tool(
                     f"otomatis dapat diskon {format_discount_percent(float(disc.get('discount_percent', 0)))}%."
                     if disc.get("enabled") and float(disc.get("discount_percent") or 0) > 0
                     else "Diskon bulk sedang tidak aktif."
+                ),
+            },
+            "server_tag_discount": {
+                "enabled": bool(tag_disc.get("enabled")),
+                "min_robux": int(tag_disc.get("min_robux", 1000)),
+                "discount_percent": float(tag_disc.get("discount_percent", 0)),
+                "stack_with_bulk": bool(tag_disc.get("stack_with_bulk", False)),
+                "summary": (
+                    f"Benefit Server Tag 'Anak Medusa' (MDS): pembelian >= {format_robux_amount(int(tag_disc.get('min_robux', 1000)))} Robux "
+                    f"otomatis dapat diskon {format_discount_percent(float(tag_disc.get('discount_percent', 0)))}%."
+                    if tag_disc.get("enabled") and float(tag_disc.get("discount_percent") or 0) > 0
+                    else "Diskon Server Tag sedang tidak aktif."
                 ),
             },
             "stock": {

@@ -1,7 +1,13 @@
 import json
 from typing import Optional
 
-from ..config import get_ai_global_config, get_bulk_discount_config, get_calc_min_robux, get_ticket_ai_config
+from ..config import (
+    get_ai_global_config,
+    get_bulk_discount_config,
+    get_calc_min_robux,
+    get_server_tag_discount_config,
+    get_ticket_ai_config,
+)
 from ..helpers import format_discount_percent
 from ..tickets.manager import compute_gamepass_price_with_tax, get_missing_draft_slots
 from .guardrails import is_within_work_hours
@@ -27,11 +33,20 @@ def build_static_system_prompt(guild_id: int) -> str:
     faq = (ai_cfg.get("faq_knowledge_base") or "").strip()
     min_robux = get_calc_min_robux()
     disc = get_bulk_discount_config()
+    tag_disc = get_server_tag_discount_config()
+    promo_notes: list[str] = []
     if disc.get("enabled") and float(disc.get("discount_percent") or 0) > 0:
         disc_min_str = f"{int(disc['min_robux']):,}".replace(",", ".")
         disc_pct_str = format_discount_percent(float(disc["discount_percent"]))
+        promo_notes.append(f"pembelian >= {disc_min_str} Robux diskon {disc_pct_str}%")
+    if tag_disc.get("enabled") and float(tag_disc.get("discount_percent") or 0) > 0:
+        tag_min_str = f"{int(tag_disc['min_robux']):,}".replace(",", ".")
+        tag_pct_str = format_discount_percent(float(tag_disc["discount_percent"]))
+        promo_notes.append(f"pemakai Server Tag 'Anak Medusa' (MDS) pembelian >= {tag_min_str} Robux diskon {tag_pct_str}%")
+
+    if promo_notes:
         bulk_rule = (
-            f"  4. Promo otomatis khusus Discord: pembelian >= {disc_min_str} Robux otomatis dapat diskon {disc_pct_str}% "
+            f"  4. Promo otomatis khusus Discord: {'; '.join(promo_notes)} "
             f"(sudah dihitung sistem di `update_order_draft`). Dilarang janjikan diskon tambahan di luar aturan ini atau nyatakan bukti bayar lunas. Komplain/refund/nego/`locked:true` wajib `escalate_to_human`."
         )
     else:
@@ -89,6 +104,7 @@ def build_ticket_state_block(guild_id: int, ticket: dict, draft: Optional[dict])
             "robux": d.get("robux_amount"),
             "gp_id": d.get("gamepass_id"),
             "gp_price": gp_price,
+            "tag": bool(d.get("has_server_tag")),
             "disc_pct": d.get("discount_percent") if d.get("discount_idr") else None,
             "disc_idr": d.get("discount_idr") if d.get("discount_idr") else None,
             "total_idr": d.get("total_idr"),

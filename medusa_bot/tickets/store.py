@@ -95,6 +95,7 @@ class TicketStore:
                         discount_percent REAL,
                         discount_idr INTEGER,
                         rate_note TEXT,
+                        has_server_tag INTEGER NOT NULL DEFAULT 0,
                         subtotal_idr INTEGER,
                         admin_fee_idr INTEGER,
                         total_idr INTEGER,
@@ -183,6 +184,7 @@ class TicketStore:
                     ("discount_percent", "REAL"),
                     ("discount_idr", "INTEGER"),
                     ("rate_note", "TEXT"),
+                    ("has_server_tag", "INTEGER NOT NULL DEFAULT 0"),
                     ("payment_method", "TEXT"),
                 ):
                     if col_name not in existing_cols:
@@ -362,6 +364,7 @@ class TicketStore:
             "discount_percent",
             "discount_idr",
             "rate_note",
+            "has_server_tag",
             "subtotal_idr",
             "admin_fee_idr",
             "total_idr",

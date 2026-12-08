@@ -16,6 +16,11 @@ from .helpers import (
     sync_autodelete_automod_rule,
 )
 from .remote_sync import is_remote_sync_enabled, pull_remote_config, send_heartbeat
+from .server_tag import (
+    run_server_tag_role_sweep,
+    schedule_member_tag_sync_on_activity,
+    sync_member_server_tag_role,
+)
 from .tickets.manager import run_ticket_auto_close_sweep
 
 
@@ -61,6 +66,14 @@ def register_lifecycle(bot):
     async def before_ticket_auto_close():
         await bot.wait_until_ready()
 
+    @tasks.loop(minutes=10)
+    async def server_tag_sweep_loop():
+        await run_server_tag_role_sweep(bot)
+
+    @server_tag_sweep_loop.before_loop
+    async def before_server_tag_sweep():
+        await bot.wait_until_ready()
+
     @bot.event
     async def on_ready():
         print(f"✅ Bot aktif sebagai {bot.user} (ID: {bot.user.id})")
@@ -84,7 +97,11 @@ def register_lifecycle(bot):
 
         if not ticket_auto_close_loop.is_running():
             ticket_auto_close_loop.start()
-            print("✅ Ticket auto-close & auto-rating 1 jam dimulai (interval 60s)")
+            print("✅ Ticket auto-close & auto-rating dimulai (interval 60s)")
+
+        if not server_tag_sweep_loop.is_running():
+            server_tag_sweep_loop.start()
+            print("✅ Server Tag ('Anak Medusa') auto-role sweep dimulai (interval 10m)")
 
         for guild in bot.guilds:
             cfg = get_autodelete_config(guild.id)
@@ -107,6 +124,8 @@ def register_lifecycle(bot):
         if message and message.guild is None:
             await handle_dm_payment_message(bot, message)
             return
+        if message and message.guild and message.author and not message.author.bot:
+            schedule_member_tag_sync_on_activity(bot, message.author, source="message")
         handled_ticket = await handle_ticket_message_event(bot, message)
         if handled_ticket:
             return
@@ -117,6 +136,27 @@ def register_lifecycle(bot):
     @bot.listen("on_typing")
     async def on_typing_ticket_debounce(channel, user, _when):
         await handle_ticket_typing_event(bot, channel, user)
+
+    @bot.listen("on_member_update")
+    async def on_member_update_server_tag(before, after):
+        if after and not after.bot and after.guild:
+            before_pg = getattr(before, "primary_guild", None)
+            after_pg = getattr(after, "primary_guild", None)
+            if before_pg != after_pg:
+                await sync_member_server_tag_role(bot, after, force_rest=False, source="member_update")
+
+    @bot.listen("on_user_update")
+    async def on_user_update_server_tag(before, after):
+        if not after or after.bot:
+            return
+        before_pg = getattr(before, "primary_guild", None)
+        after_pg = getattr(after, "primary_guild", None)
+        if before_pg == after_pg:
+            return
+        for guild in bot.guilds:
+            member = guild.get_member(after.id)
+            if member:
+                await sync_member_server_tag_role(bot, member, force_rest=False, source="user_update")
 
     @bot.listen("on_message_edit")
     async def on_message_edit_autodelete(_before, after):

@@ -44,6 +44,7 @@ from ..helpers import (
     upload_payment_proof,
 )
 from ..remote_sync import mark_web_order_done, push_ticket_summary
+from ..server_tag import sync_member_server_tag_role
 from ..stock import format_robux_amount, load_stock_info
 from .store import get_ticket_store, now_ts
 
@@ -158,7 +159,11 @@ def parse_ticket_amount_and_currency(
     return None
 
 
-def compute_deterministic_quote(method: str, robux_amount: int) -> dict:
+def compute_deterministic_quote(
+    method: str,
+    robux_amount: int,
+    has_server_tag: bool = False,
+) -> dict:
     """
     Deterministic Robux -> IDR + QRIS admin fee pricing for Via Commun, Via Send, Gamepass.
     """
@@ -187,7 +192,11 @@ def compute_deterministic_quote(method: str, robux_amount: int) -> dict:
             "message": "Rate metode belum dikonfigurasi oleh admin.",
         }
 
-    pricing = calculate_bulk_discounted_subtotal(int(robux_amount), unit_rate_per_1k)
+    pricing = calculate_bulk_discounted_subtotal(
+        int(robux_amount),
+        unit_rate_per_1k,
+        has_server_tag=bool(has_server_tag),
+    )
     base_subtotal_idr = int(pricing["base_subtotal_idr"])
     discount_percent = float(pricing["discount_percent"])
     discount_idr = int(pricing["discount_idr"])
@@ -233,6 +242,7 @@ def compute_quote_from_user_input(
     method: str,
     raw_amount: str,
     selected_currency: Optional[str] = None,
+    has_server_tag: bool = False,
 ) -> dict:
     """
     Converts either Robux or IDR input into an exact deterministic quote
@@ -259,7 +269,12 @@ def compute_quote_from_user_input(
     if unit == "idr":
         if unit_rate_per_1k <= 0:
             return {"ok": False, "message": "Rate metode belum dikonfigurasi."}
-        robux_amount, is_bulk = convert_idr_to_robux_with_bulk_discount(value, unit_rate_per_1k, round_up=False)
+        robux_amount, is_disc = convert_idr_to_robux_with_bulk_discount(
+            value,
+            unit_rate_per_1k,
+            round_up=False,
+            has_server_tag=bool(has_server_tag),
+        )
         if robux_amount < min_robux:
             min_idr_needed = int(math.ceil(min_robux * unit_rate_per_1k / 1000))
             return {
@@ -270,22 +285,26 @@ def compute_quote_from_user_input(
                     f"untuk {SELF_ORDER_METHOD_LABELS[method]})."
                 ),
             }
-        quote = compute_deterministic_quote(method, robux_amount)
+        quote = compute_deterministic_quote(method, robux_amount, has_server_tag=bool(has_server_tag))
         if quote.get("ok"):
-            bulk_suffix = (
-                f" *(termasuk Diskon Bulk {format_discount_percent(quote['discount_percent'])}%)*"
-                if is_bulk and quote.get("discount_idr")
+            disc_suffix = (
+                f" *(termasuk {quote['rate_note']})*"
+                if is_disc and quote.get("discount_idr") and quote.get("rate_note")
                 else ""
             )
             quote["conversion_note"] = (
-                f"Konversi otomatis dari budget **{format_rupiah(value)}** → **{format_robux_amount(robux_amount)} Robux**{bulk_suffix}"
+                f"Konversi otomatis dari budget **{format_rupiah(value)}** → **{format_robux_amount(robux_amount)} Robux**{disc_suffix}"
             )
         return quote
 
-    return compute_deterministic_quote(method, value)
+    return compute_deterministic_quote(method, value, has_server_tag=bool(has_server_tag))
 
 
-def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
+def compute_exact_budget_quote(
+    method: str,
+    target_total_idr: int,
+    has_server_tag: bool = False,
+) -> dict:
     """
     Special case 'Uang Pas': customer wants to pay an exact total nominal on QRIS (e.g. Rp 45.000).
     Formula:
@@ -323,17 +342,26 @@ def compute_exact_budget_quote(method: str, target_total_idr: int) -> dict:
     admin_fee_idr = int(math.ceil(target_total * fee_rate))
     net_idr = max(0, target_total - admin_fee_idr)
     robux_amount, _is_bulk = (
-        convert_idr_to_robux_with_bulk_discount(net_idr, unit_rate_per_1k, round_up=True)
+        convert_idr_to_robux_with_bulk_discount(
+            net_idr,
+            unit_rate_per_1k,
+            round_up=True,
+            has_server_tag=bool(has_server_tag),
+        )
         if net_idr > 0
         else (0, False)
     )
-    pricing = calculate_bulk_discounted_subtotal(robux_amount, unit_rate_per_1k) if robux_amount > 0 else {
-        "base_subtotal_idr": net_idr,
-        "discount_percent": 0.0,
-        "discount_idr": 0,
-        "is_custom_rate": False,
-        "rate_note": None,
-    }
+    pricing = (
+        calculate_bulk_discounted_subtotal(robux_amount, unit_rate_per_1k, has_server_tag=bool(has_server_tag))
+        if robux_amount > 0
+        else {
+            "base_subtotal_idr": net_idr,
+            "discount_percent": 0.0,
+            "discount_idr": 0,
+            "is_custom_rate": False,
+            "rate_note": None,
+        }
+    )
 
     if robux_amount < min_robux:
         min_subtotal = int(math.ceil(min_robux * unit_rate_per_1k / 1000))
@@ -548,6 +576,16 @@ def is_staff_member(member: discord.abc.User, guild: Optional[discord.Guild]) ->
     return any(r.id in role_ids for r in member.roles)
 
 
+def _format_discount_label(discount_percent: Optional[float], rate_note: Optional[str]) -> str:
+    pct_str = format_discount_percent(float(discount_percent or 0))
+    note_lower = str(rate_note or "").lower()
+    if "bulk" in note_lower and "tag" in note_lower:
+        return f"🎉 Diskon Bulk + Tag Anak Medusa ({pct_str}%)"
+    if "tag" in note_lower:
+        return f"🏷️ Diskon Tag Anak Medusa ({pct_str}%)"
+    return f"🎉 Diskon Bulk Discord ({pct_str}%)"
+
+
 def format_price_breakdown_lines(
     subtotal_idr: int,
     admin_fee_idr: int,
@@ -556,14 +594,15 @@ def format_price_breakdown_lines(
     discount_percent: Optional[float] = None,
     discount_idr: Optional[int] = None,
     total_label: str = "Total Bayar",
+    rate_note: Optional[str] = None,
 ) -> str:
     disc_amt = int(discount_idr or 0)
     base_sub = int(base_subtotal_idr or 0)
     lines: list[str] = []
     if disc_amt > 0 and base_sub > int(subtotal_idr or 0):
-        pct_str = format_discount_percent(float(discount_percent or 0))
+        disc_label = _format_discount_label(discount_percent, rate_note)
         lines.append(f"Harga Normal: ~~{format_rupiah(base_sub)}~~")
-        lines.append(f"🎉 Diskon Bulk Discord ({pct_str}%): **-{format_rupiah(disc_amt)}**")
+        lines.append(f"{disc_label}: **-{format_rupiah(disc_amt)}**")
         lines.append(f"Subtotal Setelah Diskon: {format_rupiah(int(subtotal_idr or 0))}")
     else:
         lines.append(f"Subtotal: {format_rupiah(int(subtotal_idr or 0))}")
@@ -628,6 +667,7 @@ def build_draft_summary_embed(
             discount_percent=draft.get("discount_percent"),
             discount_idr=draft.get("discount_idr"),
             total_label="Total Bayar (QRIS)",
+            rate_note=draft.get("rate_note"),
         )
         if is_bank_transfer_eligible(int(subtotal_idr or 0)):
             price_val += (
@@ -735,6 +775,7 @@ async def issue_qris_for_ticket_draft(
         discount_percent=draft.get("discount_percent"),
         discount_idr=draft.get("discount_idr"),
         total_label="Total Transfer",
+        rate_note=draft.get("rate_note"),
     )
     embed = discord.Embed(
         title=f"💳 QRIS Pembayaran — Revisi #{rev_no}",
@@ -823,9 +864,9 @@ async def issue_bank_transfer_for_ticket_draft(
     base_sub = int(draft.get("base_subtotal_idr") or 0)
     price_lines: list[str] = []
     if disc_amt > 0 and base_sub > subtotal_idr:
-        pct_str = format_discount_percent(float(draft.get("discount_percent") or 0))
+        disc_label = _format_discount_label(draft.get("discount_percent"), draft.get("rate_note"))
         price_lines.append(f"Harga Normal: ~~{format_rupiah(base_sub)}~~")
-        price_lines.append(f"🎉 Diskon Bulk Discord ({pct_str}%): **-{format_rupiah(disc_amt)}**")
+        price_lines.append(f"{disc_label}: **-{format_rupiah(disc_amt)}**")
     price_lines.append("Biaya Admin: **Rp 0** *(Tanpa biaya admin QRIS 0,7%; biaya transfer antarbank ditanggung pengirim)*")
     price_lines.append(f"**Total Transfer: {format_rupiah(subtotal_idr)}**")
 
@@ -955,7 +996,11 @@ async def confirm_and_create_ticket_order(
         }
 
     if not draft.get("total_idr"):
-        quote = compute_deterministic_quote(str(draft["method"]), int(draft["robux_amount"]))
+        quote = compute_deterministic_quote(
+            str(draft["method"]),
+            int(draft["robux_amount"]),
+            has_server_tag=bool(draft.get("has_server_tag")),
+        )
         if not quote.get("ok"):
             return quote
         draft = await store.upsert_draft(
@@ -984,6 +1029,7 @@ async def confirm_and_create_ticket_order(
                 amount=int(draft["robux_amount"]),
                 method=str(draft["method"]),
                 gamepass_id=draft.get("gamepass_id") if draft.get("method") == "gamepass" else None,
+                has_server_tag=bool(draft.get("has_server_tag")),
             )
             if isinstance(resp, dict) and resp.get("success") and isinstance(resp.get("data"), dict):
                 order_number = str(resp["data"].get("order_number") or "").strip() or None
@@ -1139,12 +1185,16 @@ async def create_ticket_channel(
     else:
         elig_status = "UNKNOWN"
 
-    quote = compute_deterministic_quote(initial_method, int(initial_robux))
+    has_tag_result, _ = await sync_member_server_tag_role(bot, member, force_rest=True, source="ticket_open")
+    has_server_tag = bool(has_tag_result)
+
+    quote = compute_deterministic_quote(initial_method, int(initial_robux), has_server_tag=has_server_tag)
     draft_updates = {
         "revision_no": 1,
         "roblox_username": resolved_rblx,
         "method": initial_method,
         "robux_amount": int(initial_robux),
+        "has_server_tag": 1 if has_server_tag else 0,
         "gamepass_id": initial_gamepass_id if initial_method == "gamepass" else None,
         "eligibility_status": elig_status,
         "eligibility_note": elig.get("summary"),
@@ -1197,7 +1247,7 @@ async def create_ticket_channel(
 
     # Revision #2: Not eligible for Via Commun -> inform only Via Username (Via Send) is available & ask confirmation
     if initial_method == "group" and elig_status == "NOT_ELIGIBLE":
-        send_quote = compute_deterministic_quote("send", int(initial_robux))
+        send_quote = compute_deterministic_quote("send", int(initial_robux), has_server_tag=has_server_tag)
         join_links = elig.get("join_links") or []
         join_text = (" • ".join(join_links)) if join_links else ""
 
@@ -1226,6 +1276,7 @@ async def create_ticket_channel(
                     discount_percent=send_quote.get("discount_percent"),
                     discount_idr=send_quote.get("discount_idr"),
                     total_label="Total Bayar",
+                    rate_note=send_quote.get("rate_note"),
                 ),
                 inline=False,
             )
@@ -1529,6 +1580,7 @@ async def handle_proof_upload_from_url(
                 amount=int(existing_draft["robux_amount"]),
                 method=str(existing_draft.get("method") or "group"),
                 gamepass_id=existing_draft.get("gamepass_id") if existing_draft.get("method") == "gamepass" else None,
+                has_server_tag=bool(existing_draft.get("has_server_tag")),
             )
             if isinstance(order_resp, dict) and order_resp.get("success") and isinstance(order_resp.get("data"), dict):
                 order_number = str(order_resp["data"].get("order_number") or "").strip() or None

@@ -116,6 +116,18 @@ DEFAULT_BULK_DISCOUNT_CONFIG = {
     "min_robux": 10000,
     "discount_percent": 2.0,
 }
+DEFAULT_SERVER_TAG_DISCOUNT_CONFIG = {
+    "enabled": True,
+    "min_robux": 1000,
+    "discount_percent": 1.0,
+    "stack_with_bulk": False,
+}
+DEFAULT_SERVER_TAG_CONFIG = {
+    "enabled": True,
+    "role_id": None,
+    "role_name": "Anak Medusa",
+    "log_channel_id": None,
+}
 BANK_TRANSFER_MIN_AMOUNT_IDR = 1_000_000
 BANK_TRANSFER_ACCOUNT_HOLDER = "Muhamad Alamsyah"
 BANK_TRANSFER_ACCOUNTS = [
@@ -146,6 +158,7 @@ _REMOTE_GLOBAL_STATE: dict = {
     "calc_min_robux": CALC_MIN_ROBUX,
     "calc_rates": dict(CALC_RATES),
     "bulk_discount_config": dict(DEFAULT_BULK_DISCOUNT_CONFIG),
+    "server_tag_discount_config": dict(DEFAULT_SERVER_TAG_DISCOUNT_CONFIG),
     "primary_guild_id": MEDUSABLOX_GUILD_ID,
     "discord_invite_url": MEDUSABLOX_DISCORD_INVITE_URL,
     "community_groups": [],
@@ -216,6 +229,45 @@ def get_bulk_discount_config() -> dict:
         "min_robux": min_robux,
         "discount_percent": discount_percent,
     }
+
+
+def get_server_tag_discount_config() -> dict:
+    raw = _REMOTE_GLOBAL_STATE.get("server_tag_discount_config")
+    merged = dict(DEFAULT_SERVER_TAG_DISCOUNT_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    try:
+        min_robux = max(1, min(10_000_000, int(merged.get("min_robux", 1000))))
+    except (TypeError, ValueError):
+        min_robux = 1000
+    try:
+        discount_percent = round(max(0.0, min(50.0, float(merged.get("discount_percent", 1.0)))), 2)
+    except (TypeError, ValueError):
+        discount_percent = 1.0
+    return {
+        "enabled": bool(merged.get("enabled", True)),
+        "min_robux": min_robux,
+        "discount_percent": discount_percent,
+        "stack_with_bulk": bool(merged.get("stack_with_bulk", False)),
+    }
+
+
+def get_server_tag_config(guild_id: int) -> dict:
+    cfg = load_config().get(str(guild_id), {})
+    raw = cfg.get("server_tag_config") if isinstance(cfg, dict) else None
+    merged = dict(DEFAULT_SERVER_TAG_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    for id_key in ("role_id", "log_channel_id"):
+        val = merged.get(id_key)
+        if val is not None and str(val).strip().isdigit():
+            merged[id_key] = int(str(val).strip())
+        else:
+            merged[id_key] = None
+    role_name = str(merged.get("role_name") or "Anak Medusa").strip()
+    merged["role_name"] = role_name or "Anak Medusa"
+    merged["enabled"] = bool(merged.get("enabled", True))
+    return merged
 
 
 def get_primary_guild_id() -> int:
@@ -392,6 +444,10 @@ def apply_remote_config_payload(payload: dict) -> Optional[dict]:
                 merged_disc = dict(DEFAULT_BULK_DISCOUNT_CONFIG)
                 merged_disc.update(g["bulk_discount_config"])
                 _REMOTE_GLOBAL_STATE["bulk_discount_config"] = merged_disc
+            if isinstance(g.get("server_tag_discount_config"), dict):
+                merged_tag_disc = dict(DEFAULT_SERVER_TAG_DISCOUNT_CONFIG)
+                merged_tag_disc.update(g["server_tag_discount_config"])
+                _REMOTE_GLOBAL_STATE["server_tag_discount_config"] = merged_tag_disc
             if g.get("primary_guild_id"):
                 try:
                     MEDUSABLOX_GUILD_ID = int(g["primary_guild_id"])

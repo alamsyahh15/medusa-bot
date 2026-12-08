@@ -45,6 +45,7 @@ from .config import (
     get_guild_config,
     get_order_role_ids,
     get_remote_roblox_groups,
+    get_server_tag_discount_config,
     get_sticky_config,
     load_config,
     save_dm_order_session,
@@ -164,42 +165,89 @@ def format_discount_percent(percent: float) -> str:
     return formatted or "0"
 
 
-def calculate_bulk_discounted_subtotal(robux_amount: int, unit_rate_per_1k: int) -> dict:
+def calculate_bulk_discounted_subtotal(
+    robux_amount: int,
+    unit_rate_per_1k: int,
+    has_server_tag: bool = False,
+) -> dict:
     """
-    Deterministic Discord bulk discount pricing matching Laravel DiscordBotConfigService::calculateDiscordOrderPricing.
+    Deterministic Discord pricing with automatic Bulk Discount and/or
+    Server Tag ('Anak Medusa') Discount. Matches Laravel DiscordBotConfigService::calculateDiscordOrderPricing.
     """
     amt = max(0, int(robux_amount or 0))
     rate_1k = max(0, int(unit_rate_per_1k or 0))
     base_subtotal = int(math.ceil(amt * rate_1k / 1000)) if (amt > 0 and rate_1k > 0) else 0
-    cfg = get_bulk_discount_config()
-    enabled = bool(cfg.get("enabled", True))
-    min_robux = int(cfg.get("min_robux", 10000))
-    discount_pct = float(cfg.get("discount_percent", 2.0))
 
-    if enabled and discount_pct > 0 and amt >= min_robux and base_subtotal > 0:
-        discount_idr = int(math.floor(base_subtotal * (discount_pct / 100.0)))
+    bulk_cfg = get_bulk_discount_config()
+    bulk_enabled = bool(bulk_cfg.get("enabled", True))
+    bulk_min = int(bulk_cfg.get("min_robux", 10000))
+    bulk_pct = float(bulk_cfg.get("discount_percent", 2.0))
+
+    tag_cfg = get_server_tag_discount_config()
+    tag_enabled = bool(tag_cfg.get("enabled", True))
+    tag_min = int(tag_cfg.get("min_robux", 1000))
+    tag_pct = float(tag_cfg.get("discount_percent", 1.0))
+    stack_with_bulk = bool(tag_cfg.get("stack_with_bulk", False))
+
+    bulk_eligible = bulk_enabled and bulk_pct > 0 and amt >= bulk_min and base_subtotal > 0
+    tag_eligible = bool(has_server_tag) and tag_enabled and tag_pct > 0 and amt >= tag_min and base_subtotal > 0
+
+    applied_pct = 0.0
+    rate_note = None
+    discount_source = None
+
+    if bulk_eligible and tag_eligible:
+        if stack_with_bulk:
+            applied_pct = min(50.0, round(bulk_pct + tag_pct, 2))
+            rate_note = (
+                f"Discord Bulk {format_discount_percent(bulk_pct)}% + "
+                f"Tag Anak Medusa {format_discount_percent(tag_pct)}%"
+            )
+            discount_source = "bulk+server_tag"
+        elif tag_pct > bulk_pct:
+            applied_pct = tag_pct
+            min_label = f"{tag_min:,}".replace(",", ".")
+            rate_note = f"Discord Tag Anak Medusa {format_discount_percent(tag_pct)}% (>={min_label} Robux)"
+            discount_source = "server_tag"
+        else:
+            applied_pct = bulk_pct
+            min_label = f"{bulk_min:,}".replace(",", ".")
+            rate_note = f"Discord Bulk Discount {format_discount_percent(bulk_pct)}% (>={min_label} Robux)"
+            discount_source = "bulk"
+    elif bulk_eligible:
+        applied_pct = bulk_pct
+        min_label = f"{bulk_min:,}".replace(",", ".")
+        rate_note = f"Discord Bulk Discount {format_discount_percent(bulk_pct)}% (>={min_label} Robux)"
+        discount_source = "bulk"
+    elif tag_eligible:
+        applied_pct = tag_pct
+        min_label = f"{tag_min:,}".replace(",", ".")
+        rate_note = f"Discord Tag Anak Medusa {format_discount_percent(tag_pct)}% (>={min_label} Robux)"
+        discount_source = "server_tag"
+
+    if applied_pct > 0 and base_subtotal > 0:
+        discount_idr = int(math.floor(base_subtotal * (applied_pct / 100.0)))
         subtotal_idr = max(1, base_subtotal - discount_idr)
-        pct_label = format_discount_percent(discount_pct)
-        min_label = f"{min_robux:,}".replace(",", ".")
-        rate_note = f"Discord Bulk Discount {pct_label}% (>={min_label} Robux)"
         return {
             "base_subtotal_idr": base_subtotal,
-            "discount_percent": discount_pct,
+            "discount_percent": applied_pct,
             "discount_idr": discount_idr,
+            "discount_source": discount_source,
             "subtotal_idr": subtotal_idr,
             "is_custom_rate": True,
             "rate_note": rate_note,
-            "min_robux": min_robux,
+            "min_robux": bulk_min,
         }
 
     return {
         "base_subtotal_idr": base_subtotal,
         "discount_percent": 0.0,
         "discount_idr": 0,
+        "discount_source": None,
         "subtotal_idr": base_subtotal,
         "is_custom_rate": False,
         "rate_note": None,
-        "min_robux": min_robux,
+        "min_robux": bulk_min,
     }
 
 
@@ -207,11 +255,12 @@ def convert_idr_to_robux_with_bulk_discount(
     budget_idr: int,
     unit_rate_per_1k: int,
     round_up: bool = False,
+    has_server_tag: bool = False,
 ) -> tuple[int, bool]:
     """
-    Converts an IDR budget to Robux, automatically accounting for the Discord bulk discount
-    when the resulting Robux crosses the configured threshold.
-    Returns (robux_amount, is_bulk_discounted).
+    Converts an IDR budget to Robux, automatically accounting for the best applicable
+    Discord discount (Bulk Discount and/or Server Tag 'Anak Medusa' Discount).
+    Returns (robux_amount, is_discounted).
     """
     budget = max(0, int(budget_idr or 0))
     rate_1k = max(0, int(unit_rate_per_1k or 0))
@@ -219,27 +268,43 @@ def convert_idr_to_robux_with_bulk_discount(
         return 0, False
 
     normal_robux = int(math.ceil(budget * 1000 / rate_1k)) if round_up else int(math.floor(budget * 1000 / rate_1k))
-    cfg = get_bulk_discount_config()
-    enabled = bool(cfg.get("enabled", True))
-    min_robux = int(cfg.get("min_robux", 10000))
-    discount_pct = float(cfg.get("discount_percent", 2.0))
+    bulk_cfg = get_bulk_discount_config()
+    tag_cfg = get_server_tag_discount_config()
 
-    if enabled and discount_pct > 0:
-        effective_rate_1k = rate_1k * (1.0 - (discount_pct / 100.0))
-        if effective_rate_1k > 0:
-            disc_robux = (
-                int(math.ceil(budget * 1000 / effective_rate_1k))
-                if round_up
-                else int(math.floor(budget * 1000 / effective_rate_1k))
-            )
-            if not round_up:
-                while disc_robux >= min_robux:
-                    check = calculate_bulk_discounted_subtotal(disc_robux, rate_1k)
-                    if check["subtotal_idr"] <= budget:
-                        break
-                    disc_robux -= 1
-            if disc_robux >= min_robux:
-                return disc_robux, True
+    tiers: list[tuple[int, float]] = []
+    bulk_ok = bool(bulk_cfg.get("enabled", True)) and float(bulk_cfg.get("discount_percent") or 0) > 0
+    tag_ok = bool(has_server_tag) and bool(tag_cfg.get("enabled", True)) and float(tag_cfg.get("discount_percent") or 0) > 0
+    b_min = int(bulk_cfg.get("min_robux", 10000))
+    b_pct = float(bulk_cfg.get("discount_percent", 2.0))
+    t_min = int(tag_cfg.get("min_robux", 1000))
+    t_pct = float(tag_cfg.get("discount_percent", 1.0))
+
+    if bulk_ok and tag_ok and bool(tag_cfg.get("stack_with_bulk", False)):
+        tiers.append((max(b_min, t_min), min(50.0, round(b_pct + t_pct, 2))))
+    if bulk_ok:
+        tiers.append((b_min, b_pct))
+    if tag_ok:
+        tiers.append((t_min, t_pct))
+
+    # Try highest discount % first so customer gets maximum Robux for their budget
+    tiers.sort(key=lambda item: item[1], reverse=True)
+    for tier_min, tier_pct in tiers:
+        effective_rate_1k = rate_1k * (1.0 - (tier_pct / 100.0))
+        if effective_rate_1k <= 0:
+            continue
+        disc_robux = (
+            int(math.ceil(budget * 1000 / effective_rate_1k))
+            if round_up
+            else int(math.floor(budget * 1000 / effective_rate_1k))
+        )
+        if not round_up:
+            while disc_robux >= tier_min:
+                check = calculate_bulk_discounted_subtotal(disc_robux, rate_1k, has_server_tag=has_server_tag)
+                if check["subtotal_idr"] <= budget:
+                    break
+                disc_robux -= 1
+        if disc_robux >= tier_min:
+            return disc_robux, True
 
     return normal_robux, False
 
@@ -656,7 +721,11 @@ def build_calc_usage_embed() -> discord.Embed:
     return embed
 
 
-def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
+def build_calc_result_embed(
+    calc_mode: str,
+    amount: int,
+    has_server_tag: bool = False,
+) -> discord.Embed:
     rates = get_calc_rates()
     min_robux = get_calc_min_robux()
     disc_cfg = get_bulk_discount_config()
@@ -666,17 +735,28 @@ def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
     disc_pct_label = format_discount_percent(disc_pct)
     disc_min_label = f"{disc_min:,}".replace(",", ".")
 
+    tag_cfg = get_server_tag_discount_config()
+    tag_enabled = bool(tag_cfg.get("enabled")) and float(tag_cfg.get("discount_percent") or 0) > 0
+    tag_min = int(tag_cfg.get("min_robux", 1000))
+    tag_pct = float(tag_cfg.get("discount_percent", 1.0))
+    tag_pct_label = format_discount_percent(tag_pct)
+    tag_min_label = f"{tag_min:,}".replace(",", ".")
+
     if calc_mode == "robux":
         embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x2ECC71)
-        is_bulk = disc_enabled and amount >= disc_min
+        sample_pricing = calculate_bulk_discounted_subtotal(
+            amount,
+            rates.get("group", CALC_RATES["group"]),
+            has_server_tag=has_server_tag,
+        )
         desc = f"**{amount:,} Robux -> IDR**".replace(",", ".")
-        if is_bulk:
-            desc += f"\n🎉 **Diskon Bulk Discord {disc_pct_label}% Aktif!** *(≥ {disc_min_label} Robux)*"
+        if sample_pricing["is_custom_rate"] and sample_pricing.get("rate_note"):
+            desc += f"\n🎉 **{sample_pricing['rate_note']} Aktif!**"
         embed.description = desc
         result_lines = []
         for calc_type in CALC_TYPE_ORDER:
             rate = rates.get(calc_type, CALC_RATES[calc_type])
-            pricing = calculate_bulk_discounted_subtotal(amount, rate)
+            pricing = calculate_bulk_discounted_subtotal(amount, rate, has_server_tag=has_server_tag)
             total_idr = pricing["subtotal_idr"]
             if pricing["is_custom_rate"] and pricing["discount_idr"] > 0:
                 eff_rate = round(total_idr / amount, 2) if amount > 0 else 0
@@ -693,35 +773,48 @@ def build_calc_result_embed(calc_mode: str, amount: int) -> discord.Embed:
                     f"> **{format_rupiah(total_idr)}** (`Rp{rate_per_robux}/Robux`)"
                 )
         embed.add_field(name="Hasil", value="\n\n".join(result_lines), inline=False)
-        footer_text = "Perhitungan IDR dibulatkan ke atas."
-        if disc_enabled and not is_bulk:
-            footer_text += f" • Promo Discord: beli ≥ {disc_min_label} Robux otomatis diskon {disc_pct_label}%!"
-        embed.set_footer(text=footer_text)
+        footer_parts = ["Perhitungan IDR dibulatkan ke atas."]
+        if not sample_pricing["is_custom_rate"]:
+            if tag_enabled:
+                footer_parts.append(f"Tag Anak Medusa: ≥ {tag_min_label} R$ diskon {tag_pct_label}%")
+            if disc_enabled:
+                footer_parts.append(f"Bulk: ≥ {disc_min_label} R$ diskon {disc_pct_label}%")
+        embed.set_footer(text=" • ".join(footer_parts))
         return embed
 
     embed = discord.Embed(title="🧮 Kalkulator Harga", color=0x3498DB)
     embed.description = f"**{format_rupiah(amount)} -> Robux**"
     result_lines = []
-    any_bulk = False
+    any_disc = False
     for calc_type in CALC_TYPE_ORDER:
         rate = rates.get(calc_type, CALC_RATES[calc_type])
-        total_robux, is_bulk = convert_idr_to_robux_with_bulk_discount(amount, rate, round_up=False)
-        if is_bulk:
-            any_bulk = True
+        total_robux, is_disc = convert_idr_to_robux_with_bulk_discount(
+            amount,
+            rate,
+            round_up=False,
+            has_server_tag=has_server_tag,
+        )
+        if is_disc:
+            any_disc = True
         suffix = ""
         if total_robux < min_robux:
             suffix = f" • minimum {min_robux}"
-        elif is_bulk:
-            suffix = f" • 🎉 termasuk diskon {disc_pct_label}%"
+        elif is_disc:
+            p = calculate_bulk_discounted_subtotal(total_robux, rate, has_server_tag=has_server_tag)
+            p_pct = format_discount_percent(float(p.get("discount_percent") or 0))
+            suffix = f" • 🎉 termasuk diskon {p_pct}%"
         result_lines.append(
             f"{CALC_TYPE_ICONS[calc_type]} **{CALC_TYPE_LABELS[calc_type]}**\n"
             f"> **{total_robux:,} Robux**{suffix}".replace(",", ".")
         )
     embed.add_field(name="Hasil", value="\n\n".join(result_lines), inline=False)
-    footer_text = "Estimasi Robux dibulatkan ke bawah."
-    if disc_enabled and not any_bulk:
-        footer_text += f" • Promo Discord: ≥ {disc_min_label} Robux otomatis diskon {disc_pct_label}%!"
-    embed.set_footer(text=footer_text)
+    footer_parts = ["Estimasi Robux dibulatkan ke bawah."]
+    if not any_disc:
+        if tag_enabled:
+            footer_parts.append(f"Tag Anak Medusa: ≥ {tag_min_label} R$ diskon {tag_pct_label}%")
+        if disc_enabled:
+            footer_parts.append(f"Bulk: ≥ {disc_min_label} R$ diskon {disc_pct_label}%")
+    embed.set_footer(text=" • ".join(footer_parts))
     return embed
 
 
@@ -988,6 +1081,7 @@ async def place_external_order(
     amount: int,
     method: Optional[str] = None,
     gamepass_id: Optional[str] = None,
+    has_server_tag: bool = False,
 ) -> Optional[dict]:
     headers = {
         "Accept": "application/json",
@@ -1001,6 +1095,8 @@ async def place_external_order(
         payload["method"] = method
     if gamepass_id:
         payload["gamepass_id"] = str(gamepass_id)
+    if has_server_tag:
+        payload["has_server_tag"] = True
     log_debug("place_external_order.request", username=username, amount=amount, url=ROBLOX_EXTERNAL_ORDER_API)
     async with session.post(ROBLOX_EXTERNAL_ORDER_API, headers=headers, json=payload) as resp:
         log_debug("place_external_order.response", username=username, amount=amount, status=resp.status)
