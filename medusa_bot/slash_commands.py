@@ -118,7 +118,7 @@ from .rating import ManualRatingSetupView, RatingAdminProductView, RatingRequest
 from .server_tag import (
     check_member_has_server_tag,
     resolve_server_tag_role,
-    run_server_tag_role_sweep,
+    sync_guild_server_tag_roles,
     sync_member_server_tag_role,
 )
 from .tickets.store import get_ticket_store
@@ -3307,10 +3307,37 @@ def register_slash_commands(bot):
             await interaction.followup.send(f"{icon} **{member.mention}**: {msg}", ephemeral=True)
             return
 
-        await run_server_tag_role_sweep(bot)
-        cfg = get_server_tag_config(interaction.guild.id)
-        role = resolve_server_tag_role(interaction.guild)
-        await interaction.followup.send(
-            f"✅ Sinkronisasi role Server Tag (**{role.name if role else cfg.get('role_name', 'Anak Medusa')}**) selesai dijalankan.",
-            ephemeral=True,
+        stats = await sync_guild_server_tag_roles(
+            bot,
+            interaction.guild,
+            scan_recent_channels=True,
+            source="admin_sync",
         )
+        if not stats.get("ok"):
+            await interaction.followup.send(f"❌ {stats.get('error', 'Gagal sync Server Tag.')}", ephemeral=True)
+            return
+
+        mode_label = (
+            "Full Server Scan (Semua Member)"
+            if stats["mode"] == "full_rest_scan"
+            else "Fallback Channel Aktif (Server Members Intent OFF)"
+        )
+        lines = [
+            f"✅ Sinkronisasi role **{stats['role_name']}** selesai!",
+            f"• **Mode Scan:** `{mode_label}`",
+            f"• **Total Member Dicek:** `{stats['checked']}`",
+            f"• **Memakai Tag Server Ini:** `{stats['tagged_found']}`",
+            f"• **Role Diberikan (+):** `{stats['added']}` | **Dicabut (-):** `{stats['removed']}` | **Sudah Terpasang:** `{stats['already_ok']}`",
+        ]
+        if stats.get("forbidden", 0) > 0:
+            lines.append(
+                f"\n⚠️ **Gagal (403 Forbidden):** Bot tidak bisa mengatur role **{stats['role_name']}** — "
+                "pastikan di **Server Settings → Roles**, posisi role Bot berada **DI ATAS** role tersebut & punya izin **Manage Roles**!"
+            )
+        if stats.get("members_intent_missing"):
+            lines.append(
+                "\nℹ️ *Catatan: **Server Members Intent** masih OFF di Discord Developer Portal, sehingga bot hanya bisa scan member yang aktif di channel terbaru. "
+                "Untuk scan 100% semua member server sekaligus, aktifkan **Server Members Intent** di Discord Developer Portal (lalu set `ENABLE_MEMBERS_INTENT=1` di VPS), "
+                "atau arahkan member mengetik `/cek_tag`.*"
+            )
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
