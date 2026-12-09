@@ -3,6 +3,7 @@ from typing import Optional
 import discord
 
 from ..config import (
+    BANK_TRANSFER_ACCOUNTS,
     CALC_RATES,
     get_calc_rates,
     get_ticket_ai_config,
@@ -633,6 +634,16 @@ PAY_SWITCH_BANK = "medusa:ticket:pay_switch_bank"
 PAY_UPLOAD_PROOF = "medusa:ticket:pay_upload_proof"
 PAY_REVISE_ORDER = "medusa:ticket:pay_revise_order"
 PAY_CALL_ADMIN = "medusa:ticket:pay_call_admin"
+COPY_BANK_PREFIX = "medusa:copy_bank:"
+COPY_TICKET_NOMINAL = "medusa:ticket:copy_nominal"
+COPY_TICKET_USERNAME = "medusa:ticket:copy_username"
+COPY_TICKET_ORDER_ID = "medusa:ticket:copy_order_id"
+COPY_TICKET_GAMEPASS_ID = "medusa:ticket:copy_gamepass_id"
+
+_BANK_ACCOUNTS_BY_KEY = {
+    acc["bank"].strip().lower(): acc["account_number"]
+    for acc in BANK_TRANSFER_ACCOUNTS
+}
 
 
 def build_ticket_payment_choice_view(
@@ -793,11 +804,47 @@ def build_ticket_bank_action_view(*, has_foreigner: bool = False) -> discord.ui.
         )
     view.add_item(
         discord.ui.Button(
+            label="Copy BCA",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"{COPY_BANK_PREFIX}bca",
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Copy BRI",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"{COPY_BANK_PREFIX}bri",
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Copy SeaBank",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"{COPY_BANK_PREFIX}seabank",
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Copy Nominal",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=COPY_TICKET_NOMINAL,
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
             label="Ubah Nominal",
             emoji="✏️",
             style=discord.ButtonStyle.secondary,
             custom_id=PAY_REVISE_ORDER,
-            row=1,
+            row=2,
         )
     )
     view.add_item(
@@ -806,7 +853,7 @@ def build_ticket_bank_action_view(*, has_foreigner: bool = False) -> discord.ui.
             emoji="🙋",
             style=discord.ButtonStyle.secondary,
             custom_id=PAY_CALL_ADMIN,
-            row=1,
+            row=2,
         )
     )
     view.stop()
@@ -822,6 +869,38 @@ async def handle_ticket_component_interaction(
     Handles dynamic ticket component buttons (payment method/region selection & chat proof confirmation).
     Works persistently across bot restarts.
     """
+    if custom_id.startswith(COPY_BANK_PREFIX):
+        bank_key = custom_id[len(COPY_BANK_PREFIX) :].strip().lower()
+        account_no = _BANK_ACCOUNTS_BY_KEY.get(bank_key)
+        if not account_no:
+            await interaction.response.send_message("❌ Nomor rekening tidak ditemukan.", ephemeral=True)
+            return True
+        # Plain raw digits only (no markdown/backticks) so Android/iOS long-press -> Copy Text copies exact digits
+        await interaction.response.send_message(account_no, ephemeral=True)
+        return True
+
+    if custom_id in (COPY_TICKET_NOMINAL, COPY_TICKET_USERNAME, COPY_TICKET_ORDER_ID, COPY_TICKET_GAMEPASS_ID):
+        if not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("❌ Hanya tersedia di dalam channel ticket.", ephemeral=True)
+            return True
+        draft = await get_ticket_store().get_draft(interaction.channel.id) or {}
+        if custom_id == COPY_TICKET_NOMINAL:
+            pay_method = str(draft.get("payment_method") or "").lower()
+            val = draft.get("subtotal_idr") if pay_method == "bank" else (draft.get("total_idr") or draft.get("subtotal_idr"))
+            text = str(int(val)) if val else ""
+            empty_msg = "❌ Nominal belum tersedia."
+        elif custom_id == COPY_TICKET_USERNAME:
+            text = str(draft.get("roblox_username") or "").strip()
+            empty_msg = "❌ Username Roblox belum diisi."
+        elif custom_id == COPY_TICKET_ORDER_ID:
+            text = str(draft.get("order_number") or "").strip()
+            empty_msg = "❌ Order Number belum terbuat."
+        else:
+            text = str(draft.get("gamepass_id") or "").strip()
+            empty_msg = "ℹ️ Order ini tidak menggunakan Gamepass ID."
+        await interaction.response.send_message(text if text else empty_msg, ephemeral=True)
+        return True
+
     if custom_id in (PAY_CHOOSE_QRIS_ID, PAY_SWITCH_QRIS_ID):
         await _handle_confirm_order_action(interaction, payment_method="qris_id")
         return True
@@ -1706,6 +1785,58 @@ class TicketProofAdminView(discord.ui.View):
         emoji="🔒",
         style=discord.ButtonStyle.danger,
         custom_id="medusa:ticket:proof_close_ticket",
+        row=0,
     )
     async def proof_close_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
         await _handle_close_ticket_action(interaction)
+
+    @discord.ui.button(
+        label="Copy Username",
+        emoji="📋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:proof_copy_username",
+        row=1,
+    )
+    async def proof_copy_username_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
+        draft = await get_ticket_store().get_draft(interaction.channel.id) or {}
+        username = str(draft.get("roblox_username") or "").strip()
+        await interaction.response.send_message(
+            username if username else "❌ Username Roblox belum tersedia.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Copy Order ID",
+        emoji="📋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:proof_copy_order_id",
+        row=1,
+    )
+    async def proof_copy_order_id_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
+        draft = await get_ticket_store().get_draft(interaction.channel.id) or {}
+        order_no = str(draft.get("order_number") or "").strip()
+        await interaction.response.send_message(
+            order_no if order_no else "❌ Order Number belum tersedia.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Copy Gamepass ID",
+        emoji="📋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="medusa:ticket:proof_copy_gamepass_id",
+        row=1,
+    )
+    async def proof_copy_gamepass_id_btn(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
+        draft = await get_ticket_store().get_draft(interaction.channel.id) or {}
+        gp_id = str(draft.get("gamepass_id") or "").strip()
+        await interaction.response.send_message(
+            gp_id if gp_id else "ℹ️ Order ini tidak menggunakan Gamepass ID.",
+            ephemeral=True,
+        )

@@ -72,7 +72,6 @@ from .helpers import (
     fetch_user_commission,
     find_member_in_guild,
     format_bank_transfer_accounts_block,
-    format_copy_codeblock,
     format_datetime_gmt7,
     format_discount_percent,
     format_remaining_time,
@@ -1576,8 +1575,8 @@ def register_slash_commands(bot):
 
         order_data = order_response.get("data") or {}
         embed = discord.Embed(title="✅ Order berhasil dibuat", description=order_response.get("message", "External order placed successfully."), color=0x2ECC71)
-        embed.add_field(name="Order Number", value=format_copy_codeblock(order_data.get("order_number")), inline=True)
-        embed.add_field(name="Username", value=format_copy_codeblock(order_data.get("username", username)), inline=True)
+        embed.add_field(name="Order Number", value=f"`{order_data.get('order_number', '-')}`", inline=True)
+        embed.add_field(name="Username", value=f"`{order_data.get('username', username)}`", inline=True)
         embed.add_field(name="Amount", value=f"{order_data.get('amount', parsed_amount)} Robux", inline=True)
         embed.add_field(name="Method", value=order_data.get("method", "-"), inline=True)
         total_price_int = int(order_data.get("total_price", 0) or 0)
@@ -1649,7 +1648,23 @@ def register_slash_commands(bot):
                 embed.set_image(url="attachment://order_qris.png")
                 embed.add_field(name="Region QRIS", value=region_label, inline=True)
                 embed.add_field(name="QRIS Total", value=format_rupiah(qris_total), inline=True)
-                await interaction.followup.send(embed=embed, file=qris_file)
+                copy_view = None
+                if is_bank_transfer_eligible(total_price):
+                    copy_view = discord.ui.View(timeout=None)
+                    for b_key, b_lbl in (("bca", "Copy BCA"), ("bri", "Copy BRI"), ("seabank", "Copy SeaBank")):
+                        copy_view.add_item(
+                            discord.ui.Button(
+                                label=b_lbl,
+                                emoji="📋",
+                                style=discord.ButtonStyle.secondary,
+                                custom_id=f"medusa:copy_bank:{b_key}",
+                            )
+                        )
+                    copy_view.stop()
+                if copy_view is not None:
+                    await interaction.followup.send(embed=embed, file=qris_file, view=copy_view)
+                else:
+                    await interaction.followup.send(embed=embed, file=qris_file)
                 return
             except Exception as e:
                 embed.add_field(name="QRIS", value=f"Gagal generate QRIS: `{e}`", inline=False)
