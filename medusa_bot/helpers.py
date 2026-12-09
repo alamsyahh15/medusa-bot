@@ -151,13 +151,23 @@ def is_bank_transfer_eligible(amount_idr: Union[int, float]) -> bool:
         return False
 
 
+def format_copy_codeblock(value: object, fallback: str = "-") -> str:
+    """
+    Wraps a single value in a fenced code block so Discord iOS/Android/Desktop
+    renders a native 1-tap Copy button that copies ONLY the exact value.
+    """
+    clean = str(value or "").replace("```", "").strip()
+    if not clean or clean == "-":
+        return fallback
+    return f"```\n{clean}\n```"
+
+
 def format_bank_transfer_accounts_block() -> str:
-    lines = [
-        f"• **{acc['bank']}:** `{acc['account_number']}`"
+    blocks = [
+        f"**{acc['bank']}** *(A.n. {BANK_TRANSFER_ACCOUNT_HOLDER})*\n```\n{acc['account_number']}\n```"
         for acc in BANK_TRANSFER_ACCOUNTS
     ]
-    lines.append(f"• **A.n.:** `{BANK_TRANSFER_ACCOUNT_HOLDER}`")
-    return "\n".join(lines)
+    return "\n".join(blocks)
 
 
 def format_discount_percent(percent: float) -> str:
@@ -2451,8 +2461,8 @@ def build_dm_order_embed(
         description=desc,
         color=0x2ECC71 if (selected_region or payment_uploaded) else 0x1A1F5E,
     )
-    embed.add_field(name="Order Number", value=f"`{order_number}`", inline=True)
-    embed.add_field(name="Username", value=f"`{username}`", inline=True)
+    embed.add_field(name="Order Number", value=format_copy_codeblock(order_number), inline=True)
+    embed.add_field(name="Username", value=format_copy_codeblock(username), inline=True)
     embed.add_field(name="Amount", value=f"{amount} Robux", inline=True)
     embed.add_field(name="Method", value=str(method), inline=True)
     discount_amount = int(order_data.get("discount_amount", 0) or 0)
@@ -2574,18 +2584,6 @@ def build_dm_order_view(
             row=1,
         )
         view.add_item(upload_btn)
-
-    if selected_region == "bank_transfer" and not payment_uploaded:
-        for bank_key, bank_label in (("bca", "Copy BCA"), ("bri", "Copy BRI"), ("seabank", "Copy SeaBank")):
-            view.add_item(
-                discord.ui.Button(
-                    label=bank_label,
-                    emoji="📋",
-                    style=discord.ButtonStyle.secondary,
-                    custom_id=f"medusa:copy_bank:{bank_key}",
-                    row=2,
-                )
-            )
 
     view.stop()
     return view
