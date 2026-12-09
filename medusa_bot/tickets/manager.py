@@ -27,6 +27,7 @@ from ..helpers import (
     calculate_qris_total_with_admin_fee,
     convert_idr_to_robux_with_bulk_discount,
     format_bank_transfer_accounts_block,
+    format_copy_codeblock,
     format_datetime_gmt7,
     format_discount_percent,
     format_remaining_time,
@@ -632,11 +633,15 @@ def build_draft_summary_embed(
     embed.add_field(name="Status", value=f"`{ticket.get('status', 'OPEN')}`", inline=True)
     embed.add_field(name="Revisi", value=f"`Rev #{int(draft.get('revision_no') or 0)}`", inline=True)
     if draft.get("order_number"):
-        order_val = f"`{draft['order_number']}`"
+        order_val = format_copy_codeblock(draft["order_number"])
         if draft.get("order_url"):
-            order_val = f"[`{draft['order_number']}`]({draft['order_url']})"
-        embed.add_field(name="Order Number", value=order_val, inline=False)
-    embed.add_field(name="Username Roblox", value=f"`{draft.get('roblox_username') or 'Belum diisi'}`", inline=True)
+            order_val += f"[Buka di Web]({draft['order_url']})"
+        embed.add_field(name="Order Number", value=order_val, inline=True)
+    embed.add_field(
+        name="Username Roblox",
+        value=format_copy_codeblock(draft.get("roblox_username"), fallback="Belum diisi"),
+        inline=True,
+    )
     embed.add_field(name="Metode", value=f"**{method_label}**", inline=True)
     embed.add_field(
         name="Jumlah Robux",
@@ -861,10 +866,7 @@ async def issue_qris_for_ticket_draft(
     embed = discord.Embed(
         title=f"💳 QRIS Pembayaran ({region_badge}) — Revisi #{rev_no}",
         description=(
-            f"{order_line}"
-            f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
-            f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
-            f"Region QRIS: **{region_badge}**\n"
+            f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`) • **{region_badge}**\n"
             f"{gp_line}\n"
             f"{price_block}\n\n"
             "Udah beres transfer? Langsung klik **📸 Upload Bukti Bayar** di bawah ya kak! 🔥\n"
@@ -873,6 +875,9 @@ async def issue_qris_for_ticket_draft(
         color=0x1A1F5E,
         timestamp=datetime.now(timezone.utc),
     )
+    if order_number:
+        embed.add_field(name="Order Number", value=format_copy_codeblock(order_number), inline=True)
+    embed.add_field(name="Username Roblox", value=format_copy_codeblock(draft.get("roblox_username")), inline=True)
     embed.set_image(url=f"attachment://{filename}")
     embed.set_footer(
         text=f"Merchant: {merchant_name} • {region_badge} • Revisi #{rev_no}" + (f" • {order_number}" if order_number else "")
@@ -960,12 +965,10 @@ async def issue_bank_transfer_for_ticket_draft(
     embed = discord.Embed(
         title=f"🏦 Transfer Bank — Revisi #{rev_no}",
         description=(
-            f"{order_line}"
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
-            f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
             f"{gp_line}\n"
             + "\n".join(price_lines)
-            + "\n\n**Rekening Tujuan:**\n"
+            + "\n\n**Rekening Tujuan (Tap ikon salin di kanan atas kotak):**\n"
             + format_bank_transfer_accounts_block()
             + "\n\nUdah beres transfer? Langsung klik **📸 Upload Bukti Bayar** di bawah ya kak! 🔥\n"
             "*Mau ganti ke QRIS atau ubah nominal sebelum transfer? Pakai tombol di bawah ya.*"
@@ -973,6 +976,10 @@ async def issue_bank_transfer_for_ticket_draft(
         color=0x0EA5E9,
         timestamp=datetime.now(timezone.utc),
     )
+    if order_number:
+        embed.add_field(name="Order Number", value=format_copy_codeblock(order_number), inline=True)
+    embed.add_field(name="Username Roblox", value=format_copy_codeblock(draft.get("roblox_username")), inline=True)
+    embed.add_field(name="Nominal Transfer", value=format_copy_codeblock(subtotal_idr), inline=True)
     embed.set_footer(
         text=f"Transfer Bank (BCA / BRI / SeaBank) • Revisi #{rev_no}" + (f" • {order_number}" if order_number else "")
     )
@@ -1783,18 +1790,14 @@ async def handle_proof_upload_from_url(
     total_text = format_rupiah(paid_nominal) if paid_nominal else "-"
     roblox_username = draft.get("roblox_username") or "-"
 
-    if order_number:
-        order_val = f"[`{order_number}`]({order_url})" if order_url else f"`{order_number}`"
-    else:
-        order_val = "`-`"
-
     desc_lines = [
-        f"• **Order:** {order_val} | **Roblox:** `{roblox_username}`",
         f"• **Item:** **{robux_text}** ({method_label}) — **{total_text}** *({pay_label})*",
     ]
+    if order_number and order_url:
+        desc_lines.append(f"• **Link Order Web:** [Buka `{order_number}`]({order_url})")
     if method == "gamepass" and draft.get("gamepass_id"):
         gp_id = draft["gamepass_id"]
-        desc_lines.append(f"• **Gamepass:** [`{gp_id}`](https://www.roblox.com/game-pass/{gp_id})")
+        desc_lines.append(f"• **Link Gamepass:** [Buka Gamepass](https://www.roblox.com/game-pass/{gp_id})")
     desc_lines.append(f"• **Bukti:** [Lihat Lampiran]({image_url})")
 
     if web_paid_synced:
@@ -1814,6 +1817,10 @@ async def handle_proof_upload_from_url(
         color=embed_color,
         timestamp=datetime.now(timezone.utc),
     )
+    summary_embed.add_field(name="Order Number", value=format_copy_codeblock(order_number), inline=True)
+    summary_embed.add_field(name="Username Roblox", value=format_copy_codeblock(roblox_username), inline=True)
+    if method == "gamepass" and draft.get("gamepass_id"):
+        summary_embed.add_field(name="Gamepass ID", value=format_copy_codeblock(draft["gamepass_id"]), inline=True)
     summary_embed.set_thumbnail(url=image_url)
     await channel.send(
         content=f"Mantap kak {author.mention}! Bukti pembayaran udah diterima. {role_mentions}".strip(),
@@ -1895,9 +1902,9 @@ async def complete_ticket_order(
         timestamp=completed_dt,
     )
     invoice_embed.add_field(name="Status", value="✅ **SELESAI / SUCCESS**", inline=True)
-    invoice_embed.add_field(name="Order ID Rating", value=f"`{rating_order_id}`", inline=True)
-    invoice_embed.add_field(name="Order Web", value=f"`{web_order_number}`", inline=True)
-    invoice_embed.add_field(name="Username Roblox", value=f"`{roblox_username}`", inline=True)
+    invoice_embed.add_field(name="Order ID Rating", value=format_copy_codeblock(rating_order_id), inline=True)
+    invoice_embed.add_field(name="Order Web", value=format_copy_codeblock(web_order_number), inline=True)
+    invoice_embed.add_field(name="Username Roblox", value=format_copy_codeblock(roblox_username), inline=True)
     invoice_embed.add_field(
         name="Produk & Jumlah",
         value=f"**{product_name}**" + (f" ({format_robux_amount(robux_amount)} Robux)" if robux_amount > 0 else ""),

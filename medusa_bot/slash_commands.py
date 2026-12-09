@@ -72,6 +72,7 @@ from .helpers import (
     fetch_user_commission,
     find_member_in_guild,
     format_bank_transfer_accounts_block,
+    format_copy_codeblock,
     format_datetime_gmt7,
     format_discount_percent,
     format_remaining_time,
@@ -1575,8 +1576,8 @@ def register_slash_commands(bot):
 
         order_data = order_response.get("data") or {}
         embed = discord.Embed(title="✅ Order berhasil dibuat", description=order_response.get("message", "External order placed successfully."), color=0x2ECC71)
-        embed.add_field(name="Order Number", value=order_data.get("order_number", "-"), inline=True)
-        embed.add_field(name="Username", value=order_data.get("username", username), inline=True)
+        embed.add_field(name="Order Number", value=format_copy_codeblock(order_data.get("order_number")), inline=True)
+        embed.add_field(name="Username", value=format_copy_codeblock(order_data.get("username", username)), inline=True)
         embed.add_field(name="Amount", value=f"{order_data.get('amount', parsed_amount)} Robux", inline=True)
         embed.add_field(name="Method", value=order_data.get("method", "-"), inline=True)
         total_price_int = int(order_data.get("total_price", 0) or 0)
