@@ -10,6 +10,7 @@ from ..tickets.manager import (
     SELF_ORDER_METHOD_LABELS,
     SELF_ORDER_METHODS,
     check_username_commun_eligibility,
+    cleanup_superseded_order_messages,
     compute_deterministic_quote,
     compute_exact_budget_quote,
     compute_gamepass_price_with_tax,
@@ -249,10 +250,22 @@ async def execute_tool(
             )
 
             new_rev = (prev_rev + 1) if (nominal_or_method_changed or prev_rev == 0) else prev_rev
-            if nominal_or_method_changed and draft.get("qris_status") == "ACTIVE":
-                await supersede_previous_qris_message(channel, draft, new_rev)
-                updates["qris_status"] = "SUPERSEDED"
-                qris_superseded = True
+            if nominal_or_method_changed:
+                was_active = draft.get("qris_status") == "ACTIVE"
+                await cleanup_superseded_order_messages(
+                    channel,
+                    draft,
+                    new_rev,
+                    delete_qris=True,
+                    delete_choice=True,
+                    delete_revision=True,
+                    strip_welcome_summary=True,
+                )
+                updates["qris_message_id"] = None
+                updates["payment_choice_message_id"] = None
+                updates["revision_message_id"] = None
+                updates["qris_status"] = "NONE"
+                qris_superseded = was_active
 
             updates.update(
                 {

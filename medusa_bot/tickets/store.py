@@ -100,6 +100,9 @@ class TicketStore:
                         admin_fee_idr INTEGER,
                         total_idr INTEGER,
                         qris_message_id TEXT,
+                        welcome_message_id TEXT,
+                        revision_message_id TEXT,
+                        payment_choice_message_id TEXT,
                         qris_status TEXT NOT NULL DEFAULT 'NONE',
                         payment_method TEXT,
                         order_number TEXT,
@@ -186,6 +189,9 @@ class TicketStore:
                     ("rate_note", "TEXT"),
                     ("has_server_tag", "INTEGER NOT NULL DEFAULT 0"),
                     ("payment_method", "TEXT"),
+                    ("welcome_message_id", "TEXT"),
+                    ("revision_message_id", "TEXT"),
+                    ("payment_choice_message_id", "TEXT"),
                 ):
                     if col_name not in existing_cols:
                         conn.execute(f"ALTER TABLE ticket_order_drafts ADD COLUMN {col_name} {col_def}")
@@ -369,6 +375,9 @@ class TicketStore:
             "admin_fee_idr",
             "total_idr",
             "qris_message_id",
+            "welcome_message_id",
+            "revision_message_id",
+            "payment_choice_message_id",
             "qris_status",
             "payment_method",
             "order_number",

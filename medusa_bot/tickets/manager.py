@@ -687,22 +687,80 @@ def build_draft_summary_embed(
     return embed
 
 
-async def supersede_previous_qris_message(channel: discord.TextChannel, draft: dict, new_rev: int) -> None:
-    prev_msg_id = draft.get("qris_message_id")
-    if not prev_msg_id or draft.get("qris_status") != "ACTIVE":
-        return
+async def _delete_message_safely(channel: discord.TextChannel, message_id: Optional[str]) -> bool:
+    if not message_id or not str(message_id).strip().isdigit():
+        return False
     try:
-        old_msg = await channel.fetch_message(int(prev_msg_id))
-        notice = f"⚠️ **[PEMBAYARAN LAMA DIBATALKAN — Diganti Revisi #{new_rev}]** Jangan transfer pakai instruksi ini ya kak!"
-        old_embed = old_msg.embeds[0] if old_msg.embeds else None
-        if old_embed:
-            old_embed.color = discord.Color.red()
-            old_embed.title = f"❌ [BATAL] {old_embed.title or 'Instruksi Pembayaran'}"
-            await old_msg.edit(content=notice, embed=old_embed, view=None)
-        else:
-            await old_msg.edit(content=notice, view=None)
+        msg = await channel.fetch_message(int(str(message_id).strip()))
+        await msg.delete()
+        return True
+    except discord.NotFound:
+        return True
     except Exception:
-        pass
+        return False
+
+
+async def cleanup_superseded_order_messages(
+    channel: discord.TextChannel,
+    draft: dict,
+    new_rev: int,
+    *,
+    delete_qris: bool = True,
+    delete_choice: bool = True,
+    delete_revision: bool = False,
+    strip_welcome_summary: bool = False,
+) -> None:
+    """
+    Keeps ticket channels clean on order revision / payment method switch by deleting
+    outdated QRIS, payment-choice, and previous revision messages instead of piling them up.
+    Falls back to editing '[BATAL]' only if Discord blocks deletion.
+    """
+    if delete_qris:
+        prev_qris_id = draft.get("qris_message_id")
+        if prev_qris_id and str(prev_qris_id).strip().isdigit():
+            deleted = await _delete_message_safely(channel, prev_qris_id)
+            if not deleted and draft.get("qris_status") == "ACTIVE":
+                try:
+                    old_msg = await channel.fetch_message(int(prev_qris_id))
+                    notice = f"⚠️ **[PEMBAYARAN LAMA DIBATALKAN — Diganti Revisi #{new_rev}]** Jangan transfer pakai instruksi ini ya kak!"
+                    old_embed = old_msg.embeds[0] if old_msg.embeds else None
+                    if old_embed:
+                        old_embed.color = discord.Color.red()
+                        old_embed.title = f"❌ [BATAL] {old_embed.title or 'Instruksi Pembayaran'}"
+                        await old_msg.edit(content=notice, embed=old_embed, view=None)
+                    else:
+                        await old_msg.edit(content=notice, view=None)
+                except Exception:
+                    pass
+
+    if delete_choice:
+        await _delete_message_safely(channel, draft.get("payment_choice_message_id"))
+
+    if delete_revision:
+        await _delete_message_safely(channel, draft.get("revision_message_id"))
+
+    if strip_welcome_summary:
+        welcome_id = draft.get("welcome_message_id")
+        if welcome_id and str(welcome_id).strip().isdigit():
+            try:
+                welcome_msg = await channel.fetch_message(int(str(welcome_id).strip()))
+                if welcome_msg.embeds and len(welcome_msg.embeds) > 1:
+                    # Keep Welcome card + control buttons intact, strip the outdated 2nd order summary embed
+                    await welcome_msg.edit(embeds=[welcome_msg.embeds[0]])
+            except Exception:
+                pass
+
+
+async def supersede_previous_qris_message(channel: discord.TextChannel, draft: dict, new_rev: int) -> None:
+    await cleanup_superseded_order_messages(
+        channel,
+        draft,
+        new_rev,
+        delete_qris=True,
+        delete_choice=True,
+        delete_revision=False,
+        strip_welcome_summary=False,
+    )
 
 
 async def issue_qris_for_ticket_draft(
@@ -832,6 +890,7 @@ async def issue_qris_for_ticket_draft(
     updated_draft = await store.upsert_draft(
         channel.id,
         qris_message_id=str(sent_msg.id),
+        payment_choice_message_id=None,
         qris_status="ACTIVE",
         payment_method=stored_pay_method,
     )
@@ -925,6 +984,7 @@ async def issue_bank_transfer_for_ticket_draft(
     updated_draft = await store.upsert_draft(
         channel.id,
         qris_message_id=str(sent_msg.id),
+        payment_choice_message_id=None,
         qris_status="ACTIVE",
         payment_method="bank",
     )
@@ -980,9 +1040,24 @@ async def send_payment_method_choice_for_ticket_draft(
 
     from .views import build_ticket_payment_choice_view
 
-    await channel.send(
+    await cleanup_superseded_order_messages(
+        channel,
+        draft,
+        rev_no,
+        delete_qris=True,
+        delete_choice=True,
+        delete_revision=False,
+        strip_welcome_summary=False,
+    )
+    sent_choice = await channel.send(
         embed=embed,
         view=build_ticket_payment_choice_view(has_foreigner=True, allow_bank=allow_bank),
+    )
+    await get_ticket_store().upsert_draft(
+        channel.id,
+        payment_choice_message_id=str(sent_choice.id),
+        qris_message_id=None,
+        qris_status="NONE",
     )
     return {
         "ok": True,
@@ -1345,11 +1420,12 @@ async def create_ticket_channel(
             inline=False,
         )
 
-        await channel.send(
+        welcome_msg = await channel.send(
             content=mention_line,
             embeds=[embed, fallback_embed],
             view=TicketEligibilityFallbackView(),
         )
+        await store.upsert_draft(channel.id, welcome_message_id=str(welcome_msg.id))
         return channel, f"Ticket siap di {channel.mention} — cek info eligibility Via Commun & konfirmasi Via Username ya kak!"
 
     note_parts = []
@@ -1383,7 +1459,8 @@ async def create_ticket_channel(
         extra_note="\n".join(note_parts),
     )
 
-    await channel.send(content=mention_line, embeds=[embed, summary_embed], view=TicketControlView())
+    welcome_msg = await channel.send(content=mention_line, embeds=[embed, summary_embed], view=TicketControlView())
+    await store.upsert_draft(channel.id, welcome_message_id=str(welcome_msg.id))
 
     return channel, f"Ticket kamu udah siap di {channel.mention} — yuk langsung konfirmasi! ⚡"
 

@@ -24,6 +24,7 @@ from .manager import (
     CHAT_PROOF_IGNORE_PREFIX,
     build_draft_summary_embed,
     check_username_commun_eligibility,
+    cleanup_superseded_order_messages,
     close_ticket_channel,
     complete_ticket_order,
     compute_deterministic_quote,
@@ -489,8 +490,15 @@ async def _handle_switch_to_send_and_confirm(interaction: discord.Interaction) -
         return
 
     new_rev = max(1, int(draft.get("revision_no") or 0) + 1)
-    if draft.get("qris_status") == "ACTIVE":
-        await supersede_previous_qris_message(interaction.channel, draft, new_rev)
+    await cleanup_superseded_order_messages(
+        interaction.channel,
+        draft,
+        new_rev,
+        delete_qris=True,
+        delete_choice=True,
+        delete_revision=True,
+        strip_welcome_summary=True,
+    )
 
     await store.upsert_draft(
         interaction.channel.id,
@@ -504,6 +512,11 @@ async def _handle_switch_to_send_and_confirm(interaction: discord.Interaction) -
         subtotal_idr=send_quote["subtotal_idr"],
         admin_fee_idr=send_quote["admin_fee_idr"],
         total_idr=send_quote["total_idr"],
+        qris_message_id=None,
+        payment_choice_message_id=None,
+        revision_message_id=None,
+        qris_status="NONE",
+        payment_method=None,
         order_number=None,
         order_url=None,
     )
@@ -1128,8 +1141,15 @@ async def handle_ticket_modal_submit(
     elig_status = ("ELIGIBLE" if elig.get("eligible") else "NOT_ELIGIBLE") if elig.get("checked") else "UNKNOWN"
 
     new_rev = int(draft.get("revision_no") or 0) + 1
-    if draft.get("qris_status") == "ACTIVE":
-        await supersede_previous_qris_message(interaction.channel, draft, new_rev)
+    await cleanup_superseded_order_messages(
+        interaction.channel,
+        draft,
+        new_rev,
+        delete_qris=True,
+        delete_choice=True,
+        delete_revision=True,
+        strip_welcome_summary=True,
+    )
 
     updated_draft = await store.upsert_draft(
         interaction.channel.id,
@@ -1149,7 +1169,10 @@ async def handle_ticket_modal_submit(
         total_idr=quote["total_idr"],
         eligibility_status=elig_status,
         eligibility_note=elig.get("summary"),
-        qris_status="SUPERSEDED" if draft.get("qris_status") == "ACTIVE" else "NONE",
+        qris_message_id=None,
+        payment_choice_message_id=None,
+        revision_message_id=None,
+        qris_status="NONE",
         payment_method=None,
         order_number=None,
         order_url=None,
@@ -1181,7 +1204,8 @@ async def handle_ticket_modal_submit(
                 ),
                 inline=False,
             )
-        await interaction.channel.send(embed=fallback_embed, view=TicketEligibilityFallbackView())
+        sent_rev = await interaction.channel.send(embed=fallback_embed, view=TicketEligibilityFallbackView())
+        await store.upsert_draft(interaction.channel.id, revision_message_id=str(sent_rev.id))
         await interaction.followup.send("⚠️ Akun belum eligible Via Commun — cek konfirmasi Via Username di channel!", ephemeral=True)
         return True
 
@@ -1210,7 +1234,8 @@ async def handle_ticket_modal_submit(
         color=0x3B82F6,
         extra_note="\n".join(note_parts),
     )
-    await interaction.channel.send(embed=embed, view=TicketRevisionActionView())
+    sent_rev = await interaction.channel.send(embed=embed, view=TicketRevisionActionView())
+    await store.upsert_draft(interaction.channel.id, revision_message_id=str(sent_rev.id))
     await interaction.followup.send("✅ Detail order udah diperbarui — langsung klik tombol Konfirmasi di bawah!", ephemeral=True)
     return True
 
