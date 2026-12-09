@@ -824,7 +824,7 @@ async def issue_qris_for_ticket_draft(
 
     qris_view = build_ticket_qris_action_view(
         region=norm_region,
-        has_foreigner=has_foreigner,
+        has_foreigner=True,
         allow_bank=is_bank_transfer_eligible(subtotal_idr),
     )
     sent_msg = await channel.send(embed=embed, file=file, view=qris_view)
@@ -920,9 +920,7 @@ async def issue_bank_transfer_for_ticket_draft(
 
     from .views import build_ticket_bank_action_view
 
-    gcfg = get_guild_config(guild.id) or {}
-    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
-    sent_msg = await channel.send(embed=embed, view=build_ticket_bank_action_view(has_foreigner=has_foreigner))
+    sent_msg = await channel.send(embed=embed, view=build_ticket_bank_action_view(has_foreigner=True))
     store = get_ticket_store()
     updated_draft = await store.upsert_draft(
         channel.id,
@@ -955,17 +953,12 @@ async def send_payment_method_choice_for_ticket_draft(
     order_line = f"Order Number: `{order_number}`\n" if order_number else ""
     method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
 
-    gcfg = get_guild_config(guild.id) or {}
-    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
     allow_bank = is_bank_transfer_eligible(subtotal_idr)
 
     option_lines = [
         f"• **🇮🇩 QRIS Indonesia** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*",
+        f"• **🌐 QRIS Luar Negeri (Cross-Border)** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*",
     ]
-    if has_foreigner:
-        option_lines.append(
-            f"• **🌐 QRIS Luar Negeri (Cross-Border)** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*"
-        )
     if allow_bank:
         option_lines.append(
             f"• **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Khusus ≥ Rp 1.000.000, tanpa biaya admin QRIS 0,7%)*"
@@ -989,7 +982,7 @@ async def send_payment_method_choice_for_ticket_draft(
 
     await channel.send(
         embed=embed,
-        view=build_ticket_payment_choice_view(has_foreigner=has_foreigner, allow_bank=allow_bank),
+        view=build_ticket_payment_choice_view(has_foreigner=True, allow_bank=allow_bank),
     )
     return {
         "ok": True,
@@ -999,12 +992,11 @@ async def send_payment_method_choice_for_ticket_draft(
         "total_idr": total_qris_idr,
         "order_number": order_number,
         "message": (
-            f"Order `{order_number}` siap! Silakan pilih metode pembayaran (QRIS Indonesia"
-            + (" / QRIS Luar Negeri" if has_foreigner else "")
-            + (" / Transfer Bank" if allow_bank else "")
-            + ") pada tombol di bawah."
+            f"Order `{order_number}` siap! Silakan pilih **🇮🇩 QRIS Indonesia** / **🌐 QRIS Luar Negeri**"
+            + (" / **🏦 Transfer Bank**" if allow_bank else "")
+            + " pada tombol di bawah."
             if order_number
-            else "Silakan pilih metode pembayaran pada tombol di bawah."
+            else "Silakan pilih **🇮🇩 QRIS Indonesia** / **🌐 QRIS Luar Negeri** pada tombol di bawah."
         ),
     }
 
@@ -1130,7 +1122,7 @@ async def confirm_and_create_ticket_order(
             ),
         }
 
-    if norm_pay is None and (has_foreigner or bank_eligible):
+    if norm_pay is None:
         choice_res = await send_payment_method_choice_for_ticket_draft(channel, guild, draft)
         choice_res["order_url"] = order_url
         choice_res["order_warning"] = order_warning

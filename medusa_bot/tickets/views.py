@@ -613,6 +613,7 @@ async def _handle_close_ticket_action(interaction: discord.Interaction) -> None:
 
 PAY_CHOOSE_QRIS_ID = "medusa:ticket:pay_choose_qris_id"
 PAY_CHOOSE_QRIS_FOREIGN = "medusa:ticket:pay_choose_qris_foreign"
+PAY_SELECT_BANK = "medusa:ticket:pay_select_bank"
 PAY_SWITCH_QRIS_ID = "medusa:ticket:pay_switch_qris_id"
 PAY_SWITCH_QRIS_FOREIGN = "medusa:ticket:pay_switch_qris_foreign"
 PAY_SWITCH_BANK = "medusa:ticket:pay_switch_bank"
@@ -658,7 +659,7 @@ def build_ticket_payment_choice_view(
                 label="Transfer Bank (BCA/BRI/SeaBank)",
                 emoji="🏦",
                 style=discord.ButtonStyle.success,
-                custom_id="medusa:ticket:pay_choose_bank",
+                custom_id=PAY_SELECT_BANK,
                 row=0,
             )
         )
@@ -814,7 +815,7 @@ async def handle_ticket_component_interaction(
     if custom_id in (PAY_CHOOSE_QRIS_FOREIGN, PAY_SWITCH_QRIS_FOREIGN):
         await _handle_confirm_order_action(interaction, payment_method="qris_foreign")
         return True
-    if custom_id == PAY_SWITCH_BANK:
+    if custom_id in (PAY_SELECT_BANK, PAY_SWITCH_BANK):
         await _handle_confirm_order_action(interaction, payment_method="bank")
         return True
     if custom_id == PAY_UPLOAD_PROOF:

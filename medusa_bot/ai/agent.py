@@ -134,9 +134,14 @@ async def _try_deterministic_fast_path(
                 else ""
             )
             warning_note = f" ({res['order_warning']})" if res.get("order_warning") else ""
+            if res.get("awaiting_payment_method"):
+                return (
+                    f"Sip kak, order{order_label} udah siap! "
+                    f"Pilih **🇮🇩 QRIS Indonesia** atau **🌐 QRIS Luar Negeri** (atau **🏦 Transfer Bank** jika ≥ Rp 1.000.000) di tombol atas ya kak.{after_hours_note}{warning_note}"
+                )
             return (
-                f"Sip kak, order{order_label} & QRIS udah dibuat di atas ya! "
-                f"Langsung scan dan kirim bukti transfer di sini.{after_hours_note}{warning_note}"
+                f"Sip kak, order{order_label} & instruksi pembayaran udah dibuat di atas ya! "
+                f"Langsung bayar dan kirim bukti transfer di sini.{after_hours_note}{warning_note}"
             )
 
     return None
