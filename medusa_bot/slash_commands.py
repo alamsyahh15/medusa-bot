@@ -1524,8 +1524,20 @@ def register_slash_commands(bot):
     @app_commands.describe(
         username="Username Roblox yang mau dibuatkan order",
         amount="Jumlah Robux, contoh: 125 atau 1k",
+        region="Pilih region QRIS pembayaran: Indonesia (default) atau Luar Negeri",
     )
-    async def order_slash(interaction: discord.Interaction, username: str, amount: str):
+    @app_commands.choices(
+        region=[
+            app_commands.Choice(name="🇮🇩 Indonesia (QRIS Lokal)", value="indonesia"),
+            app_commands.Choice(name="🌐 Luar Negeri (QRIS Foreigner)", value="luar_negeri"),
+        ]
+    )
+    async def order_slash(
+        interaction: discord.Interaction,
+        username: str,
+        amount: str,
+        region: Optional[app_commands.Choice[str]] = None,
+    ):
         if not await ensure_order_interaction_access(interaction):
             return
         username = sanitize_roblox_username(username) or username.strip()
@@ -1600,21 +1612,41 @@ def register_slash_commands(bot):
                 ),
                 inline=False,
             )
-        has_order_qris = bool(guild_config and guild_config.get("static_qris"))
+        selected_qris_region = region.value if region else "indonesia"
+        if selected_qris_region == "luar_negeri":
+            target_qris_payload = guild_config.get("foreigner_static_qris") if guild_config else None
+            region_label = "🌐 Luar Negeri"
+        else:
+            target_qris_payload = guild_config.get("static_qris") if guild_config else None
+            region_label = "🇮🇩 Indonesia"
+
+        has_order_qris = bool(target_qris_payload)
+        if selected_qris_region == "luar_negeri" and not has_order_qris:
+            embed.add_field(
+                name="QRIS Luar Negeri",
+                value="⚠️ QRIS Luar Negeri belum disetup di server ini. Jalankan `/qrissetup` atau pilih Indonesia.",
+                inline=False,
+            )
+            if guild_config and guild_config.get("static_qris"):
+                target_qris_payload = guild_config.get("static_qris")
+                region_label = "🇮🇩 Indonesia (Fallback)"
+                has_order_qris = True
+
         if has_order_qris and total_price > 0:
             merchant_name = (
                 guild_config.get("merchant_name")
-                or parse_merchant_name_from_qris_payload(guild_config.get("static_qris", ""))
+                or parse_merchant_name_from_qris_payload(target_qris_payload or "")
                 or "Merchant"
             )
             try:
                 qris_total = calculate_qris_total_with_admin_fee(total_price)
-                qris_payload = build_dynamic_qris_payload(guild_config["static_qris"], total_price)
+                qris_payload = build_dynamic_qris_payload(target_qris_payload, total_price)
                 if not qris_payload:
                     raise ValueError("Format payload QRIS tidak valid.")
                 qris_image = generate_qris_image(qris_payload, qris_total, merchant_name, original_amount=total_price)
                 qris_file = discord.File(qris_image, filename="order_qris.png")
                 embed.set_image(url="attachment://order_qris.png")
+                embed.add_field(name="Region QRIS", value=region_label, inline=True)
                 embed.add_field(name="QRIS Total", value=format_rupiah(qris_total), inline=True)
                 await interaction.followup.send(embed=embed, file=qris_file)
                 return

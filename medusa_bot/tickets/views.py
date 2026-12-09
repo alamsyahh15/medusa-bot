@@ -611,14 +611,227 @@ async def _handle_close_ticket_action(interaction: discord.Interaction) -> None:
     )
 
 
+PAY_CHOOSE_QRIS_ID = "medusa:ticket:pay_choose_qris_id"
+PAY_CHOOSE_QRIS_FOREIGN = "medusa:ticket:pay_choose_qris_foreign"
+PAY_SWITCH_QRIS_ID = "medusa:ticket:pay_switch_qris_id"
+PAY_SWITCH_QRIS_FOREIGN = "medusa:ticket:pay_switch_qris_foreign"
+PAY_SWITCH_BANK = "medusa:ticket:pay_switch_bank"
+PAY_UPLOAD_PROOF = "medusa:ticket:pay_upload_proof"
+PAY_REVISE_ORDER = "medusa:ticket:pay_revise_order"
+PAY_CALL_ADMIN = "medusa:ticket:pay_call_admin"
+
+
+def build_ticket_payment_choice_view(
+    *,
+    has_foreigner: bool = False,
+    allow_bank: bool = False,
+) -> discord.ui.View:
+    """
+    Dynamic persistent-by-custom_id selector allowing customer to pick:
+    - QRIS Indonesia
+    - QRIS Luar Negeri (if configured on guild)
+    - Transfer Bank BCA/BRI/SeaBank (if subtotal >= Rp 1.000.000)
+    """
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="QRIS Indonesia",
+            emoji="🇮🇩",
+            style=discord.ButtonStyle.primary,
+            custom_id=PAY_CHOOSE_QRIS_ID,
+            row=0,
+        )
+    )
+    if has_foreigner:
+        view.add_item(
+            discord.ui.Button(
+                label="QRIS Luar Negeri",
+                emoji="🌐",
+                style=discord.ButtonStyle.primary,
+                custom_id=PAY_CHOOSE_QRIS_FOREIGN,
+                row=0,
+            )
+        )
+    if allow_bank:
+        view.add_item(
+            discord.ui.Button(
+                label="Transfer Bank (BCA/BRI/SeaBank)",
+                emoji="🏦",
+                style=discord.ButtonStyle.success,
+                custom_id="medusa:ticket:pay_choose_bank",
+                row=0,
+            )
+        )
+    view.add_item(
+        discord.ui.Button(
+            label="Ubah Nominal",
+            emoji="✏️",
+            style=discord.ButtonStyle.secondary,
+            custom_id=PAY_REVISE_ORDER,
+            row=1 if (has_foreigner and allow_bank) else 0,
+        )
+    )
+    view.stop()
+    return view
+
+
+def build_ticket_qris_action_view(
+    *,
+    region: str = "indonesia",
+    has_foreigner: bool = False,
+    allow_bank: bool = False,
+) -> discord.ui.View:
+    """
+    Action bar under Ticket QRIS embed with 1-click region toggle (Indonesia <-> Luar Negeri)
+    and Bank Transfer switch (>= Rp 1.000.000). Handled persistently via handle_ticket_component_interaction.
+    """
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Upload Bukti Bayar",
+            emoji="📸",
+            style=discord.ButtonStyle.success,
+            custom_id=PAY_UPLOAD_PROOF,
+            row=0,
+        )
+    )
+    if region == "luar_negeri":
+        view.add_item(
+            discord.ui.Button(
+                label="Ganti ke QRIS Indonesia",
+                emoji="🇮🇩",
+                style=discord.ButtonStyle.primary,
+                custom_id=PAY_SWITCH_QRIS_ID,
+                row=0,
+            )
+        )
+    elif has_foreigner:
+        view.add_item(
+            discord.ui.Button(
+                label="Ganti ke QRIS Luar Negeri",
+                emoji="🌐",
+                style=discord.ButtonStyle.primary,
+                custom_id=PAY_SWITCH_QRIS_FOREIGN,
+                row=0,
+            )
+        )
+    if allow_bank:
+        view.add_item(
+            discord.ui.Button(
+                label="Ganti ke Transfer Bank",
+                emoji="🏦",
+                style=discord.ButtonStyle.primary,
+                custom_id=PAY_SWITCH_BANK,
+                row=0,
+            )
+        )
+    view.add_item(
+        discord.ui.Button(
+            label="Ubah Nominal",
+            emoji="✏️",
+            style=discord.ButtonStyle.secondary,
+            custom_id=PAY_REVISE_ORDER,
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Panggil Admin",
+            emoji="🙋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=PAY_CALL_ADMIN,
+            row=1,
+        )
+    )
+    view.stop()
+    return view
+
+
+def build_ticket_bank_action_view(*, has_foreigner: bool = False) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Upload Bukti Bayar",
+            emoji="📸",
+            style=discord.ButtonStyle.success,
+            custom_id=PAY_UPLOAD_PROOF,
+            row=0,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Ganti ke QRIS Indonesia",
+            emoji="🇮🇩",
+            style=discord.ButtonStyle.primary,
+            custom_id=PAY_SWITCH_QRIS_ID,
+            row=0,
+        )
+    )
+    if has_foreigner:
+        view.add_item(
+            discord.ui.Button(
+                label="Ganti ke QRIS Luar Negeri",
+                emoji="🌐",
+                style=discord.ButtonStyle.primary,
+                custom_id=PAY_SWITCH_QRIS_FOREIGN,
+                row=0,
+            )
+        )
+    view.add_item(
+        discord.ui.Button(
+            label="Ubah Nominal",
+            emoji="✏️",
+            style=discord.ButtonStyle.secondary,
+            custom_id=PAY_REVISE_ORDER,
+            row=1,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Panggil Admin",
+            emoji="🙋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=PAY_CALL_ADMIN,
+            row=1,
+        )
+    )
+    view.stop()
+    return view
+
+
 async def handle_ticket_component_interaction(
     bot,
     interaction: discord.Interaction,
     custom_id: str,
 ) -> bool:
     """
-    Handles dynamic ticket component buttons (e.g. confirming whether a chat image is payment proof).
+    Handles dynamic ticket component buttons (payment method/region selection & chat proof confirmation).
+    Works persistently across bot restarts.
     """
+    if custom_id in (PAY_CHOOSE_QRIS_ID, PAY_SWITCH_QRIS_ID):
+        await _handle_confirm_order_action(interaction, payment_method="qris_id")
+        return True
+    if custom_id in (PAY_CHOOSE_QRIS_FOREIGN, PAY_SWITCH_QRIS_FOREIGN):
+        await _handle_confirm_order_action(interaction, payment_method="qris_foreign")
+        return True
+    if custom_id == PAY_SWITCH_BANK:
+        await _handle_confirm_order_action(interaction, payment_method="bank")
+        return True
+    if custom_id == PAY_UPLOAD_PROOF:
+        opened = await open_ticket_proof_modal(bot, interaction)
+        if not opened:
+            await interaction.response.send_message(
+                "📸 Langsung kirim screenshot bukti pembayaran di channel ticket ini ya kak!",
+                ephemeral=True,
+            )
+        return True
+    if custom_id == PAY_REVISE_ORDER:
+        await _handle_revise_order_button(interaction)
+        return True
+    if custom_id == PAY_CALL_ADMIN:
+        await _handle_call_admin_action(interaction)
+        return True
+
     if custom_id.startswith(CHAT_PROOF_IGNORE_PREFIX):
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return True
@@ -936,6 +1149,7 @@ async def handle_ticket_modal_submit(
         eligibility_status=elig_status,
         eligibility_note=elig.get("summary"),
         qris_status="SUPERSEDED" if draft.get("qris_status") == "ACTIVE" else "NONE",
+        payment_method=None,
         order_number=None,
         order_url=None,
     )

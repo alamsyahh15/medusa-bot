@@ -38,6 +38,7 @@ from ..helpers import (
     is_bank_transfer_eligible,
     lookup_roblox_user,
     make_dynamic_qris,
+    parse_merchant_name_from_qris_payload,
     parse_robux_amount_input,
     place_external_order,
     sanitize_roblox_username,
@@ -708,6 +709,7 @@ async def issue_qris_for_ticket_draft(
     channel: discord.TextChannel,
     guild: discord.Guild,
     draft: dict,
+    region: str = "indonesia",
 ) -> dict:
     if draft.get("is_locked"):
         return {
@@ -726,14 +728,35 @@ async def issue_qris_for_ticket_draft(
         }
 
     gcfg = get_guild_config(guild.id) or {}
-    static_qris = gcfg.get("static_qris")
-    merchant_name = gcfg.get("merchant_name") or "MedusaBlox"
-    if not static_qris:
-        return {
-            "ok": False,
-            "error": "QRIS_NOT_CONFIGURED",
-            "message": "QRIS server belum disetup admin nih. Klik Panggil Admin ya kak.",
-        }
+    norm_region = "luar_negeri" if str(region or "").strip().lower() in ("luar_negeri", "foreign", "foreigner", "qris_foreign", "qris_luar_negeri", "international") else "indonesia"
+    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
+
+    if norm_region == "luar_negeri":
+        static_qris = gcfg.get("foreigner_static_qris")
+        if not static_qris:
+            return {
+                "ok": False,
+                "error": "FOREIGNER_QRIS_NOT_CONFIGURED",
+                "message": "QRIS Luar Negeri (Foreigner) belum dikonfigurasi di server ini. Silakan pilih **🇮🇩 QRIS Indonesia** ya kak.",
+            }
+        region_badge = "🌐 Luar Negeri"
+        stored_pay_method = "qris_foreign"
+    else:
+        static_qris = gcfg.get("static_qris")
+        if not static_qris:
+            return {
+                "ok": False,
+                "error": "QRIS_NOT_CONFIGURED",
+                "message": "QRIS server belum disetup admin nih. Klik Panggil Admin ya kak.",
+            }
+        region_badge = "🇮🇩 Indonesia"
+        stored_pay_method = "qris_id"
+
+    merchant_name = (
+        gcfg.get("merchant_name")
+        or parse_merchant_name_from_qris_payload(static_qris)
+        or "MedusaBlox"
+    )
 
     try:
         dynamic_payload = make_dynamic_qris(static_qris, total_idr)
@@ -756,7 +779,7 @@ async def issue_qris_for_ticket_draft(
         merchant_name,
         subtotal_idr,
     )
-    filename = f"qris_rev{rev_no}_{total_idr}.png"
+    filename = f"qris_{norm_region}_rev{rev_no}_{total_idr}.png"
     file = discord.File(qr_buf, filename=filename)
 
     method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
@@ -778,28 +801,31 @@ async def issue_qris_for_ticket_draft(
         rate_note=draft.get("rate_note"),
     )
     embed = discord.Embed(
-        title=f"💳 QRIS Pembayaran — Revisi #{rev_no}",
+        title=f"💳 QRIS Pembayaran ({region_badge}) — Revisi #{rev_no}",
         description=(
             f"{order_line}"
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`)\n"
             f"Username Roblox: `{draft.get('roblox_username') or '-'}`\n"
+            f"Region QRIS: **{region_badge}**\n"
             f"{gp_line}\n"
             f"{price_block}\n\n"
             "Udah beres transfer? Langsung klik **📸 Upload Bukti Bayar** di bawah ya kak! 🔥\n"
-            "*Berubah pikiran sebelum transfer? Klik **✏️ Ubah Nominal** aja, QRIS ini bakal otomatis kebatalin.*"
+            "*Mau ganti QRIS region lain / ubah nominal sebelum transfer? Pakai tombol di bawah, QRIS ini bakal otomatis kebatalin.*"
         ),
         color=0x1A1F5E,
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"Merchant: {merchant_name} • Revisi #{rev_no}" + (f" • {order_number}" if order_number else ""))
+    embed.set_footer(
+        text=f"Merchant: {merchant_name} • {region_badge} • Revisi #{rev_no}" + (f" • {order_number}" if order_number else "")
+    )
 
-    from .views import TicketQrisActionView, TicketQrisWithBankActionView
+    from .views import build_ticket_qris_action_view
 
-    qris_view = (
-        TicketQrisWithBankActionView()
-        if is_bank_transfer_eligible(subtotal_idr)
-        else TicketQrisActionView()
+    qris_view = build_ticket_qris_action_view(
+        region=norm_region,
+        has_foreigner=has_foreigner,
+        allow_bank=is_bank_transfer_eligible(subtotal_idr),
     )
     sent_msg = await channel.send(embed=embed, file=file, view=qris_view)
     store = get_ticket_store()
@@ -807,12 +833,14 @@ async def issue_qris_for_ticket_draft(
         channel.id,
         qris_message_id=str(sent_msg.id),
         qris_status="ACTIVE",
-        payment_method="qris",
+        payment_method=stored_pay_method,
     )
     await store.update_ticket(channel.id, status="AWAITING_PAYMENT")
     return {
         "ok": True,
-        "payment_method": "qris",
+        "payment_method": stored_pay_method,
+        "qris_region": norm_region,
+        "region_badge": region_badge,
         "revision_no": rev_no,
         "total_idr": total_idr,
         "order_number": order_number,
@@ -890,9 +918,11 @@ async def issue_bank_transfer_for_ticket_draft(
         text=f"Transfer Bank (BCA / BRI / SeaBank) • Revisi #{rev_no}" + (f" • {order_number}" if order_number else "")
     )
 
-    from .views import TicketBankPaymentActionView
+    from .views import build_ticket_bank_action_view
 
-    sent_msg = await channel.send(embed=embed, view=TicketBankPaymentActionView())
+    gcfg = get_guild_config(guild.id) or {}
+    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
+    sent_msg = await channel.send(embed=embed, view=build_ticket_bank_action_view(has_foreigner=has_foreigner))
     store = get_ticket_store()
     updated_draft = await store.upsert_draft(
         channel.id,
@@ -914,6 +944,7 @@ async def issue_bank_transfer_for_ticket_draft(
 
 async def send_payment_method_choice_for_ticket_draft(
     channel: discord.TextChannel,
+    guild: discord.Guild,
     draft: dict,
 ) -> dict:
     rev_no = max(1, int(draft.get("revision_no") or 1))
@@ -924,24 +955,42 @@ async def send_payment_method_choice_for_ticket_draft(
     order_line = f"Order Number: `{order_number}`\n" if order_number else ""
     method_label = SELF_ORDER_METHOD_LABELS.get(draft.get("method"), draft.get("method") or "-")
 
+    gcfg = get_guild_config(guild.id) or {}
+    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
+    allow_bank = is_bank_transfer_eligible(subtotal_idr)
+
+    option_lines = [
+        f"• **🇮🇩 QRIS Indonesia** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*",
+    ]
+    if has_foreigner:
+        option_lines.append(
+            f"• **🌐 QRIS Luar Negeri (Cross-Border)** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*"
+        )
+    if allow_bank:
+        option_lines.append(
+            f"• **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Khusus ≥ Rp 1.000.000, tanpa biaya admin QRIS 0,7%)*"
+        )
+
     embed = discord.Embed(
         title=f"💳 Pilih Metode Pembayaran — Revisi #{rev_no}",
         description=(
             f"{order_line}"
             f"**{format_robux_amount(int(draft.get('robux_amount') or 0))} Robux** (`{method_label}`) • "
             f"Roblox: `{draft.get('roblox_username') or '-'}`\n\n"
-            "Karena transaksi kamu **≥ Rp 1.000.000**, kamu bisa pilih salah satu metode pembayaran:\n"
-            f"1. **🏦 Transfer Bank (BCA / BRI / SeaBank)** — **{format_rupiah(subtotal_idr)}** *(Tanpa biaya admin QRIS 0,7%)*\n"
-            f"2. **💳 QRIS Dinamis** — **{format_rupiah(total_qris_idr)}** *(termasuk biaya admin QRIS {format_rupiah(admin_fee_idr)})*\n\n"
-            "Klik tombol pilihan kamu di bawah ya kak! 👇"
+            "Silakan pilih metode / region pembayaran di bawah:\n"
+            + "\n".join(option_lines)
+            + "\n\nKlik tombol pilihan kamu di bawah ya kak! 👇"
         ),
         color=0x2ECC71,
         timestamp=datetime.now(timezone.utc),
     )
 
-    from .views import TicketPaymentMethodChoiceView
+    from .views import build_ticket_payment_choice_view
 
-    await channel.send(embed=embed, view=TicketPaymentMethodChoiceView())
+    await channel.send(
+        embed=embed,
+        view=build_ticket_payment_choice_view(has_foreigner=has_foreigner, allow_bank=allow_bank),
+    )
     return {
         "ok": True,
         "awaiting_payment_method": True,
@@ -950,10 +999,12 @@ async def send_payment_method_choice_for_ticket_draft(
         "total_idr": total_qris_idr,
         "order_number": order_number,
         "message": (
-            f"Order `{order_number}` siap! Karena transaksi > Rp 1.000.000, silakan pilih **🏦 Transfer Bank ({format_rupiah(subtotal_idr)})** "
-            f"atau **💳 QRIS ({format_rupiah(total_qris_idr)})** di bawah."
+            f"Order `{order_number}` siap! Silakan pilih metode pembayaran (QRIS Indonesia"
+            + (" / QRIS Luar Negeri" if has_foreigner else "")
+            + (" / Transfer Bank" if allow_bank else "")
+            + ") pada tombol di bawah."
             if order_number
-            else f"Transaksi > Rp 1.000.000! Pilih **🏦 Transfer Bank ({format_rupiah(subtotal_idr)})** atau **💳 QRIS ({format_rupiah(total_qris_idr)})** di bawah."
+            else "Silakan pilih metode pembayaran pada tombol di bawah."
         ),
     }
 
@@ -1048,9 +1099,16 @@ async def confirm_and_create_ticket_order(
 
     subtotal_idr = int(draft.get("subtotal_idr") or 0)
     bank_eligible = is_bank_transfer_eligible(subtotal_idr)
+    gcfg = get_guild_config(guild.id) or {}
+    has_foreigner = bool(gcfg.get("foreigner_static_qris"))
+
     norm_pay = str(payment_method or "").strip().lower() or None
     if norm_pay in ("transfer", "transfer_bank", "bank_transfer", "bca", "bri", "seabank"):
         norm_pay = "bank"
+    elif norm_pay in ("qris_foreign", "qris_luar_negeri", "luar_negeri", "foreign", "foreigner", "international", "ln"):
+        norm_pay = "qris_foreign"
+    elif norm_pay in ("qris", "qris_id", "qris_indonesia", "indonesia", "indo", "lokal"):
+        norm_pay = "qris_id"
 
     if norm_pay == "bank":
         pay_res = await issue_bank_transfer_for_ticket_draft(channel, guild, draft)
@@ -1072,29 +1130,32 @@ async def confirm_and_create_ticket_order(
             ),
         }
 
-    if norm_pay is None and bank_eligible:
-        choice_res = await send_payment_method_choice_for_ticket_draft(channel, draft)
+    if norm_pay is None and (has_foreigner or bank_eligible):
+        choice_res = await send_payment_method_choice_for_ticket_draft(channel, guild, draft)
         choice_res["order_url"] = order_url
         choice_res["order_warning"] = order_warning
         return choice_res
 
-    qris_res = await issue_qris_for_ticket_draft(channel, guild, draft)
+    target_region = "luar_negeri" if norm_pay == "qris_foreign" else "indonesia"
+    qris_res = await issue_qris_for_ticket_draft(channel, guild, draft, region=target_region)
     if not qris_res.get("ok"):
         return qris_res
 
+    region_badge = qris_res.get("region_badge", "🇮🇩 Indonesia")
     return {
         "ok": True,
-        "payment_method": "qris",
+        "payment_method": qris_res["payment_method"],
+        "qris_region": qris_res["qris_region"],
         "order_number": order_number,
         "order_url": order_url,
         "order_warning": order_warning,
         "revision_no": qris_res["revision_no"],
         "total_idr": qris_res["total_idr"],
         "message": (
-            f"Gas! Order `{order_number}` & QRIS Revisi #{qris_res['revision_no']} "
+            f"Gas! Order `{order_number}` & QRIS ({region_badge}) Revisi #{qris_res['revision_no']} "
             f"({format_rupiah(int(qris_res['total_idr']))}) udah siap di bawah."
             if order_number
-            else f"Gas! QRIS Revisi #{qris_res['revision_no']} ({format_rupiah(int(qris_res['total_idr']))}) udah siap di bawah."
+            else f"Gas! QRIS ({region_badge}) Revisi #{qris_res['revision_no']} ({format_rupiah(int(qris_res['total_idr']))}) udah siap di bawah."
         ),
     }
 
@@ -1640,13 +1701,16 @@ async def handle_proof_upload_from_url(
     method_label = SELF_ORDER_METHOD_LABELS.get(method, method or "-")
     robux = draft.get("robux_amount")
     robux_text = f"{format_robux_amount(int(robux))} Robux" if robux else "-"
-    pay_method = str(draft.get("payment_method") or "qris").lower()
+    pay_method = str(draft.get("payment_method") or "qris_id").lower()
     if pay_method == "bank" and draft.get("subtotal_idr"):
         paid_nominal = int(draft["subtotal_idr"])
         pay_label = "Transfer Bank"
+    elif pay_method == "qris_foreign":
+        paid_nominal = int(draft.get("total_idr") or 0)
+        pay_label = "QRIS Luar Negeri"
     else:
         paid_nominal = int(draft.get("total_idr") or 0)
-        pay_label = "QRIS"
+        pay_label = "QRIS Indonesia"
     total_text = format_rupiah(paid_nominal) if paid_nominal else "-"
     roblox_username = draft.get("roblox_username") or "-"
 

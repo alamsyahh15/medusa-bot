@@ -48,14 +48,14 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         "name": "confirm_and_create_order",
-        "description": "Konfirmasi draft lengkap, buat order resmi, dan kirim instruksi pembayaran (QRIS atau Transfer Bank khusus transaksi > Rp 1.000.000).",
+        "description": "Konfirmasi draft lengkap, buat order resmi, dan kirim pilihan / instruksi pembayaran (QRIS Indonesia, QRIS Luar Negeri, atau Transfer Bank khusus >= Rp 1.000.000).",
         "parameters": {
             "type": "object",
             "properties": {
                 "payment_method": {
                     "type": "string",
-                    "description": "Opsional: 'qris' atau 'bank' (Transfer Bank BCA/BRI/SeaBank khusus > Rp 1.000.000). Kosongkan jika customer belum memilih.",
-                    "enum": ["qris", "bank"],
+                    "description": "Opsional: 'qris_indonesia', 'qris_luar_negeri', atau 'bank' (Transfer Bank BCA/BRI/SeaBank khusus >= Rp 1.000.000). Kosongkan jika customer belum memilih.",
+                    "enum": ["qris_indonesia", "qris_luar_negeri", "bank"],
                 },
             },
             "required": [],
@@ -265,6 +265,7 @@ async def execute_tool(
                     "subtotal_idr": quote["subtotal_idr"],
                     "admin_fee_idr": quote["admin_fee_idr"],
                     "total_idr": quote["total_idr"],
+                    "payment_method": None,
                     "order_number": None,
                     "order_url": None,
                 }
