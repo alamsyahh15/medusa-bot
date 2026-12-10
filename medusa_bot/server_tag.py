@@ -22,10 +22,26 @@ _RECENT_TAG_CANDIDATES: dict[int, set[int]] = {}
 _MAX_CANDIDATES_PER_GUILD = 2000
 
 
+def _is_guild_owner(guild: Optional[discord.Guild], user_id: Optional[int]) -> bool:
+    if not guild or user_id is None:
+        return False
+    owner_id = getattr(guild, "owner_id", None)
+    if owner_id is None:
+        return False
+    try:
+        return int(owner_id) == int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+
 def _extract_primary_guild_from_obj(user: object) -> Optional[tuple[Optional[int], bool, Optional[str]]]:
     """
-    Reads discord.py >= 2.6 native PrimaryGuild attribute if available.
-    Returns (identity_guild_id, identity_enabled, tag) or None if unavailable.
+    Reads discord.py >= 2.6 native PrimaryGuild attribute ONLY when it contains an active
+    positive guild identity.
+    Discord Gateway payloads (especially MESSAGE_CREATE) often omit `primary_guild`, which
+    discord.py materializes as `PrimaryGuild(id=None, identity_enabled=False)`. Returning None
+    for empty/disabled Gateway objects forces an authoritative REST check instead of falsely
+    revoking roles!
     """
     pg = getattr(user, "primary_guild", None)
     if pg is None:
@@ -33,13 +49,13 @@ def _extract_primary_guild_from_obj(user: object) -> Optional[tuple[Optional[int
     pg_id = getattr(pg, "id", None)
     pg_enabled = getattr(pg, "identity_enabled", None)
     pg_tag = getattr(pg, "tag", None)
-    if pg_id is None and pg_enabled is None and pg_tag is None:
+    if pg_id is None or not bool(pg_enabled):
         return None
     try:
-        guild_id_int = int(pg_id) if pg_id is not None else None
+        guild_id_int = int(pg_id)
     except (TypeError, ValueError):
-        guild_id_int = None
-    return guild_id_int, bool(pg_enabled), (str(pg_tag) if pg_tag else None)
+        return None
+    return guild_id_int, True, (str(pg_tag) if pg_tag else None)
 
 
 def _parse_primary_guild_raw(raw_user: dict) -> tuple[Optional[int], bool, Optional[str]]:
@@ -191,6 +207,12 @@ async def sync_member_server_tag_role(
     if has_tag is None:
         return None, "Gagal mengecek status Server Tag sementara."
 
+    # Server Owner is excluded from auto-role add/remove (still gets accurate has_tag for discounts)
+    if _is_guild_owner(guild, member.id):
+        if has_tag:
+            return True, f"Server Tag aktif (`{tag_text or 'MDS'}`) — Server Owner dikecualikan dari auto-role."
+        return False, "Server Owner dikecualikan dari auto-role."
+
     if role is None:
         return has_tag, f"Role `{cfg.get('role_name') or 'Anak Medusa'}` tidak ditemukan di server."
 
@@ -201,6 +223,12 @@ async def sync_member_server_tag_role(
             bucket.add(member.id)
 
     has_role = role in member.roles
+    # Double-verify via authoritative REST before revoking an existing role to prevent false removals
+    if not has_tag and has_role and not force_rest:
+        recheck_tag, recheck_text = await check_member_has_server_tag(bot, guild, member, force_rest=True)
+        if recheck_tag is None:
+            return None, "Gagal memverifikasi ulang status Server Tag sementara."
+        has_tag, tag_text = recheck_tag, recheck_text
     if has_tag and not has_role:
         try:
             await member.add_roles(role, reason=f"Memasang Server Tag {tag_text or guild.name} ({source})")
@@ -240,6 +268,8 @@ def schedule_member_tag_sync_on_activity(bot, member: object, source: str = "act
     Ensures auto-role works smoothly even when Server Members Intent is disabled.
     """
     if not isinstance(member, discord.Member) or member.bot or not member.guild:
+        return
+    if _is_guild_owner(member.guild, member.id):
         return
     cfg = get_server_tag_config(member.guild.id)
     if not cfg.get("enabled", True):
@@ -328,6 +358,8 @@ async def sync_guild_server_tag_roles(
         if not raw_uid or not str(raw_uid).isdigit():
             return True
         uid = int(raw_uid)
+        if _is_guild_owner(guild, uid):
+            return True
         username = str(user_dict.get("username") or uid)
         pg_gid, pg_enabled, pg_tag = _parse_primary_guild_raw(user_dict)
         has_tag = bool(pg_enabled and pg_gid is not None and int(pg_gid) == int(guild.id))
